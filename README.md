@@ -59,7 +59,8 @@ From the repository root:
 
 ```bash
 python src/1stage_deterministic.py --params_name perturbed_cascade \
-    --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0 --STAGE1_ACTION all
+    --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0 --STAGE1_ACTION all \
+    --SIM_TRAJECTORIES 1000 --TRAINING_DETER_SAMPLES 700
 python src/2stage_stochastic_time_independent.py --params_name perturbed_cascade \
     --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0
 ```
@@ -69,6 +70,11 @@ Add `--STAGE2_CHOICE 1`, `2`, `3`, or `4` for noninteractive execution.
 The existing Slurm scripts are `src/slurm/srun_perturbed_cascade.sh` and
 `src/slurm/srun_perturbed_cascade_stage2.sh`; submit Stage II after Stage I completes.
 The original FEX tree, training settings, and other regimes' workflows are retained.
+The perturbed-cascade Slurm job generates 1,000 trajectories per seed on
+`t = 0–10` with `dt = 0.01` (1,000 simulation steps, 1,001 stored states).
+It fits on 700 finite trajectories and splits the remainder equally between
+validation and test sets. Search remains 20 rounds with 200 trees per round
+for each of dimensions 1–3, followed by 50,000 integrated fitting epochs.
 Outputs use the usual CPU/GPU Results tree, with an additional
 `perturbed_cascade/epsilon_0.2/seed_1234` directory to isolate replicates.
 Use `--CASE_DIR` for a custom seed directory, or the same `OUTPUT_ROOT` for both Slurm scripts.

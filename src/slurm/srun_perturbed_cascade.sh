@@ -58,6 +58,7 @@ PY
 echo "Starting epsilon=$epsilon, seed=$seed, output=$output_root"
 python -u src/1stage_deterministic.py --STAGE1_ACTION all \
     --params_name perturbed_cascade --PERTURB_EPSILON "$epsilon" \
+    --SIM_TRAJECTORIES 1000 --TRAINING_DETER_SAMPLES 700 \
     --SEED "$seed" --DEVICE cuda:0 --STAGE1_THREADS "$OMP_NUM_THREADS" \
     --CASE_DIR "$output_root/seed_$seed" &
 experiment_pid=$!
