@@ -1,20 +1,20 @@
 #!/bin/bash
 #SBATCH --time=12:00:00
 #SBATCH --job-name=FEX_perturbed_II
-#SBATCH --output=FEX_perturbed_II_%A_%a.out
-#SBATCH --error=FEX_perturbed_II_%A_%a.err
+#SBATCH --output=FEX_perturbed_II_%j.out
+#SBATCH --error=FEX_perturbed_II_%j.err
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user=xingjianxu@ufl.edu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=32gb
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=10gb
 #SBATCH --gres=gpu:1
-#SBATCH --array=0-2
 #SBATCH --signal=B:USR1@120
 
-# Submit after Stage I finishes. Uses the same xxjan environment and seeds.
+# One joint stochastic job after Stage-I integration; fixed seed 1234.
 set -eo pipefail
+exec 2>&1
 module load conda
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate xxjan
@@ -28,13 +28,12 @@ while [[ ! -f "$repo_root/src/2stage_stochastic_time_independent.py" ]]; do
     repo_root="$(dirname "$repo_root")"
 done
 cd "$repo_root"
-seeds=(1234 2345 3456)
-task_id="${SLURM_ARRAY_TASK_ID:?Submit with sbatch as an array}"
-if [[ ! "$task_id" =~ ^[0-2]$ ]]; then
-    echo "Invalid array index: $task_id" >&2
+if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
+    echo 'Stage II models all three components together. Submit without --array.' >&2
     exit 2
 fi
-seed="${seeds[$task_id]}"
+seed=1234
+residual_samples="${RESIDUAL_SAMPLES:-20000}"
 epsilon="${PERTURB_EPSILON:-0.2}"
 output_root="${OUTPUT_ROOT:-$repo_root/src/Example/MC_triad/Results/Results1/Results/perturbed_cascade/epsilon_$epsilon}"
 case_dir="$output_root/seed_$seed"
@@ -42,8 +41,8 @@ if [[ ! -d "$case_dir" ]]; then
     echo "Stage-I directory missing: $case_dir. Complete Stage I first." >&2
     exit 2
 fi
-export MPLCONFIGDIR="$output_root/mpl_cache_stage2_$task_id"
-export XDG_CACHE_HOME="$output_root/cache_stage2_$task_id"
+export MPLCONFIGDIR="$output_root/mpl_cache_stage2_$seed"
+export XDG_CACHE_HOME="$output_root/cache_stage2_$seed"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
 export PYTHONUNBUFFERED=1
@@ -77,6 +76,7 @@ for choice in "${choices[@]}"; do
     python -u src/2stage_stochastic_time_independent.py \
         --params_name perturbed_cascade --PERTURB_EPSILON "$epsilon" \
         --SEED "$seed" --NOISE_LEVEL 1.0 --DEVICE cuda:0 \
+        --RESIDUAL_SAMPLES "$residual_samples" \
         --CASE_DIR "$case_dir" --STAGE2_CHOICE "$choice" &
     stage2_pid=$!
     wait "$stage2_pid"

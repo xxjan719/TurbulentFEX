@@ -7,7 +7,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import *
 from Example.MC_triad.MC_triad import params_init, MC_triad_direct, MC_triad_initial_value
-from config import DIR_TRIAD, create_main_parser, case_directory
+from config import (DIR_TRIAD, create_main_parser, case_directory, record_console,
+                    format_record, write_record, save_record_checkpoint, load_record_checkpoint)
 import torch
 import torch.nn as nn
 import math
@@ -16,7 +17,6 @@ import random
 import logging
 import sympy as sp
 from pathlib import Path
-import json
 import hashlib
 import signal
 import subprocess
@@ -32,10 +32,7 @@ class Stage1Runtime:
 
     def status(self, **values):
         values.update(pid=os.getpid(), updated_unix=time.time(), elapsed_seconds=time.monotonic() - self.START)
-        path = self.OUT / 'progress.json'
-        tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(values, indent=2) + '\n')
-        tmp.replace(path)
+        write_record(self.OUT/'progress.txt', values)
 
     def save_atomic(self, obj, path):
         path = Path(path)
@@ -77,7 +74,8 @@ class Stage1Runtime:
 
     def save_selected(self, candidate):
         self.save_atomic(self.candidate_dict(candidate), self.OUT / 'selected_candidate.pt')
-        (self.OUT / 'selected_candidate.json').write_text(json.dumps(dict(action=candidate.action, loss=float(candidate.loss), expression=candidate.get_expression()), indent=2) + '\n')
+        write_record(self.OUT/'selected_candidate.txt', dict(
+            action=candidate.action, loss=float(candidate.loss), expression=candidate.get_expression()))
         self.status(stage='search_complete', best_training_loss=float(candidate.loss))
 
     def resume_integrated(self, models, optimizer, loss_history, coefficient_history):
@@ -100,18 +98,10 @@ class Stage1Runtime:
 
 REPO = Path(__file__).resolve().parents[1]
 EPSILON = .2
-SEEDS = [1234, 2345, 3456]
 
 
 class StopRequested(Exception):
     """Leave subprocess.wait before waiting again during signal cleanup."""
-
-
-def write_json(path, obj):
-    path = Path(path)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(obj, indent=2, default=str)+'\n')
-    tmp.replace(path)
 
 
 def setup_imports():
@@ -151,6 +141,9 @@ def generate(root, seed, smoke=False, trajectories=10000):
         with np.load(target) as bundle:
             if 'perturb_epsilon' not in bundle or float(bundle['perturb_epsilon']) != EPSILON:
                 raise ValueError(f'Cached dataset does not match epsilon={EPSILON}: {target}')
+            expected_shape = (100, 3, 21) if smoke else (trajectories, 3, 1001)
+            if bundle['dataset'].shape != expected_shape:
+                raise ValueError(f'Cached dataset shape differs from {expected_shape}; use a fresh --CASE_DIR: {target}')
         return
     np.random.seed(seed)
     params = triad.params_init('perturbed_cascade', sample=100 if smoke else trajectories,
@@ -164,11 +157,14 @@ def generate(root, seed, smoke=False, trajectories=10000):
     np.savez(temporary, perturb_epsilon=EPSILON, **dict(zip(names, output)))
     temporary.replace(target)
     valid = np.isfinite(output[0]).all(axis=(1, 2))
-    write_json(folder/'data_manifest.json', dict(case='perturbed_cascade', epsilon=EPSILON,
+    data_record = dict(case='perturbed_cascade', epsilon=EPSILON,
         seed=seed, shape=output[0].shape, finite_trajectories=int(valid.sum()),
         invalid_trajectories=int((~valid).sum()), dt=.01, horizon=params['T'],
         generator='Native MC_triad_direct Euler, params_name=perturbed_cascade',
-        initial_mean=m0.tolist(), initial_variance=var0.tolist(), diffusion=params['SS'].tolist()))
+        initial_mean=m0.tolist(), initial_variance=var0.tolist(), diffusion=params['SS'].tolist())
+    save_record_checkpoint(folder/'data_checkpoint.pt', data_record)
+    write_record(folder/'noise_1.0/data_record.txt', data_record)
+    print(format_record(data_record), flush=True)
 
 
 def quadratic_features(x):
@@ -181,7 +177,8 @@ def evaluate(root, seed):
     import torch
     import sympy as sp
     folder = root/f'seed_{seed}'
-    if (folder/'evaluation.json').exists():
+    if (folder/'noise_1.0/evaluation.txt').exists():
+        print((folder/'noise_1.0/evaluation.txt').read_text(), flush=True)
         return
     saved = torch.load(folder/'integrated/integrated_checkpoint.pt', map_location='cpu', weights_only=False)
     models = []
@@ -262,8 +259,36 @@ def evaluate(root, seed):
     deter_dir.mkdir(parents=True, exist_ok=True)
     (noise_dir/'final_expressions.txt').write_text(shared)
     (deter_dir/'final_expressions.txt').write_text(shared)
-    write_json(folder/'evaluation.json', report)
-    print(json.dumps(report,indent=2),flush=True)
+    write_record(folder/'noise_1.0/evaluation.txt', report)
+    print(format_record(report), flush=True)
+
+
+def check_stage1_manifest(settings):
+    """All dimensions must use the same source, data settings and seed."""
+    case = (Path(settings.CASE_DIR).expanduser().resolve() if settings.CASE_DIR else
+            case_directory(REPO/'src/Example/MC_triad', settings.params_name,
+                           settings.DEVICE, settings.PERTURB_EPSILON, settings.SEED))
+    if case.name != f'seed_{settings.SEED}':
+        raise ValueError(f'CASE_DIR must end in seed_{settings.SEED}: {case}')
+    sources = ['src/1stage_deterministic.py', 'src/config.py', 'src/utils/FEX.py',
+        'src/utils/controller.py', 'src/utils/Sampler.py', 'src/utils/Pool.py',
+        'src/utils/Train_Integrator.py', 'src/utils/constant.py', 'src/utils/helper.py',
+        'src/Example/MC_triad/MC_triad.py']
+    resolved = vars(settings).copy()
+    for key in ('STAGE1_ACTION', 'TRAIN_WORKING_DIM', 'TRAIN_THREE_DIMENSION_INTEGRATED', 'CASE_DIR'):
+        resolved.pop(key, None)
+    manifest = dict(seed=settings.SEED, epsilon=settings.PERTURB_EPSILON,
+        smoke=settings.STAGE1_SMOKE, settings=resolved,
+        source_sha256={name: hashlib.sha256((REPO/name).read_bytes()).hexdigest() for name in sources})
+    target = case/'experiment_checkpoint.pt'
+    previous = load_record_checkpoint(target, case/'experiment_manifest.json')
+    if previous is not None:
+        if previous != manifest:
+            raise ValueError(f'Existing experiment source/settings differ; choose a fresh --CASE_DIR: {case}')
+        return
+    case.mkdir(parents=True, exist_ok=True)
+    save_record_checkpoint(target, manifest)
+    write_record(case/'noise_1.0/experiment_record.txt', manifest)
 
 
 def run_stage1_batch(settings):
@@ -293,30 +318,16 @@ def run_stage1_batch(settings):
         print('Passed energy preservation, original cascade equivalence, perturbation bound.')
         return
     root.mkdir(parents=True,exist_ok=True)
-    status_path=root/(f'status_seed_{args.seed}.json' if args.seed is not None else 'status.json')
+    status_path=root/f'status_seed_{args.seed}.txt'
     if args.command in ['generate','evaluate']:
         if args.seed is None: raise ValueError('--seed is required')
         if args.command=='generate': generate(root,args.seed,args.smoke,settings.SIM_TRAJECTORIES)
         else: evaluate(root,args.seed)
         return
-    seeds=[args.seed] if args.seed is not None else SEEDS
+    seeds=[args.seed]
     env=os.environ.copy()
     env.update(MPLCONFIGDIR=str(root/'mpl_cache'),XDG_CACHE_HOME=str(root/'cache'),
                OPENBLAS_NUM_THREADS=str(args.threads),OMP_NUM_THREADS=str(args.threads),PYTHONUNBUFFERED='1')
-    # Per-seed manifests make array jobs independent and prevent incompatible resumes.
-    sources=['src/1stage_deterministic.py','src/config.py','src/utils/FEX.py',
-             'src/utils/controller.py','src/utils/Sampler.py','src/utils/Pool.py',
-             'src/utils/Train_Integrator.py','src/utils/constant.py','src/utils/helper.py',
-             'src/Example/MC_triad/MC_triad.py']
-    hashes={p:hashlib.sha256((REPO/p).read_bytes()).hexdigest() for p in sources}
-    for seed in seeds:
-        folder=root/f'seed_{seed}';folder.mkdir(exist_ok=True)
-        manifest_path=folder/'experiment_manifest.json'
-        manifest=dict(seed=seed,epsilon=EPSILON,smoke=args.smoke,source_sha256=hashes,
-                      settings=vars(settings))
-        if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
-            raise ValueError(f'Existing experiment settings/source differ; choose a new --CASE_DIR: {folder}')
-        write_json(manifest_path,manifest)
     # Keep every shared CLI setting; only select the action/dimension per child.
     base_command = [sys.executable, str(REPO/'src/1stage_deterministic.py'), *sys.argv[1:]]
     commands = []
@@ -332,8 +343,8 @@ def run_stage1_batch(settings):
         commands.append((seed, 'evaluate', command('evaluate')))
     for index,(seed,stage,cmd) in enumerate(commands):
         folder=root/f'seed_{seed}';folder.mkdir(exist_ok=True)
-        log=folder/f'{stage}.log'
-        write_json(status_path,dict(status='running',seed=seed,stage=stage,
+        log=folder/f'{stage}.txt'
+        write_record(status_path,dict(status='running',seed=seed,stage=stage,
             supervisor_pid=os.getpid(),command=cmd,log=str(log),task_index=index,total_tasks=len(commands),updated_unix=time.time()))
         print(f'Running seed={seed}, stage={stage}; log={log}',flush=True)
         process = None
@@ -344,7 +355,13 @@ def run_stage1_batch(settings):
         signal.signal(signal.SIGUSR1,stop)
         try:
             with log.open('a') as stream:
-                process=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT,env=env)
+                process=subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, bufsize=1, env=env)
+                for line in process.stdout:
+                    stream.write(line)
+                    stream.flush()
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
                 process.wait()
         except StopRequested as requested:
             signum=requested.args[0]
@@ -359,24 +376,33 @@ def run_stage1_batch(settings):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-            write_json(status_path,dict(status='interrupted',seed=seed,stage=stage,
+            write_record(status_path,dict(status='interrupted',seed=seed,stage=stage,
                 signal=signum,log=str(log),updated_unix=time.time()))
             raise SystemExit(128+signum)
         if process.returncode:
-            write_json(status_path,dict(status='failed',seed=seed,stage=stage,
+            write_record(status_path,dict(status='failed',seed=seed,stage=stage,
                 returncode=process.returncode,log=str(log),updated_unix=time.time()))
             raise RuntimeError(f'Failed {stage} seed {seed}: {log}')
-    write_json(status_path,dict(status='complete',seeds=seeds,updated_unix=time.time()))
-    if not args.smoke:
-        summaries=[json.loads((root/f'seed_{seed}'/'evaluation.json').read_text()) for seed in seeds]
-        if args.seed is None:
-            write_json(root/'evaluation_all_seeds.json',summaries)
+    write_record(status_path,dict(status='complete',seeds=seeds,updated_unix=time.time()))
     print('All requested seeds completed.',flush=True)
 
 
 
 parser = create_main_parser()
 args = parser.parse_args()
+
+transcript_path = None
+if args.params_name == 'perturbed_cascade':
+    log_device = args.DEVICE if torch.cuda.is_available() and args.DEVICE != 'cpu' else 'cpu'
+    if log_device == 'auto':
+        log_device = 'cuda:0'
+    log_case = (Path(args.LOG_SAVE_PATH or args.CASE_DIR).expanduser().resolve()
+                if args.LOG_SAVE_PATH or args.CASE_DIR else
+                case_directory(DIR_TRIAD, args.params_name, log_device, args.PERTURB_EPSILON, args.SEED))
+    log_action = args.STAGE1_ACTION or ('integrate' if args.TRAIN_THREE_DIMENSION_INTEGRATED else 'search')
+    log_label = (f'dimension_{args.TRAIN_WORKING_DIM}' if log_action == 'search' else
+                 {'generate': 'prepare', 'integrate': 'integrated', 'all': 'pipeline'}.get(log_action, log_action))
+    transcript_path = record_console(log_case/f'noise_{args.NOISE_LEVEL}'/f'log_{log_label}_{args.NOISE_LEVEL}.txt')
 
 # Optional batch orchestration uses this same entry point and training loops.
 if args.STAGE1_ACTION is not None:
@@ -388,6 +414,8 @@ if args.STAGE1_ACTION is not None:
         args.DEVICE = 'cuda:0' if torch.cuda.is_available() else 'cpu'
     if args.DEVICE.startswith('cuda') and not torch.cuda.is_available():
         raise RuntimeError('CUDA was requested but is unavailable; check the GPU allocation and PyTorch environment.')
+    if args.STAGE1_ACTION != 'self-test':
+        check_stage1_manifest(args)
     torch.set_num_threads(args.STAGE1_THREADS)
     torch.set_num_interop_threads(1)
     if args.STAGE1_ACTION in ('all', 'generate', 'evaluate', 'self-test'):
@@ -434,7 +462,9 @@ if args.STAGE1_ACTION in ('search', 'integrate'):
     hookdir = Path(args.LOG_SAVE_PATH) / (
         f'dimension_{args.TRAIN_WORKING_DIM}' if args.STAGE1_ACTION == 'search' else 'integrated')
     hooks = Stage1Runtime(hookdir)
-    (hookdir/'hyperparameters.json').write_text(json.dumps(vars(args), indent=2)+'\n')
+    record_name = (f'record_dimension_{args.TRAIN_WORKING_DIM}_{args.NOISE_LEVEL}.txt'
+                   if args.STAGE1_ACTION == 'search' else f'record_integrated_{args.NOISE_LEVEL}.txt')
+    write_record(Path(args.LOG_SAVE_PATH)/f'noise_{args.NOISE_LEVEL}'/record_name, vars(args))
     hooks.status(stage='initializing', seed=args.SEED, dimension=args.TRAIN_WORKING_DIM)
 
 
@@ -531,10 +561,13 @@ np.random.seed(SEED)  # Use same seed for reproducibility
 selected_indices = np.random.choice(valid_dataset.shape[0], size=effective_train_samples, replace=False)
 dataset = valid_dataset[selected_indices]
 if hooks is not None:
-    np.save(Path(args.LOG_SAVE_PATH)/'training_indices.npy', selected_indices)
+    # Parallel searches write only inside their own dimension directories.
+    # The single integrated fit records the shared split used by evaluation.
+    split_dir = hooks.OUT if args.STAGE1_ACTION == 'search' else Path(args.LOG_SAVE_PATH)
+    np.save(split_dir/'training_indices.npy', selected_indices)
     remaining = np.setdiff1d(np.arange(len(valid_dataset)), selected_indices)
-    np.save(Path(args.LOG_SAVE_PATH)/'validation_indices.npy', remaining[:len(remaining)//2])
-    np.save(Path(args.LOG_SAVE_PATH)/'test_indices.npy', remaining[len(remaining)//2:])
+    np.save(split_dir/'validation_indices.npy', remaining[:len(remaining)//2])
+    np.save(split_dir/'test_indices.npy', remaining[len(remaining)//2:])
 print(f'[INFO] Selected dataset shape: {dataset.shape}')
 print(f'[INFO] Right now it is ok for data. We use it for the first stage training: FEX'.center(60,'='))
 
@@ -597,9 +630,9 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
             logging.basicConfig(
                          level=logging.INFO,
                          format='%(asctime)s - %(levelname)s - %(message)s',
-                         handlers=[
-                         logging.FileHandler(log_file, encoding='utf-8'),  
-                         logging.StreamHandler(sys.stdout)])
+                         handlers=([logging.StreamHandler(sys.stdout)] if transcript_path else
+                                   [logging.FileHandler(log_file, encoding='utf-8'),
+                                    logging.StreamHandler(sys.stdout)]))
             print(f'[DEBUG] Logging setup completed successfully')
         except Exception as e:
             print(f'[ERROR] Failed to set up logging: {e}')
@@ -905,8 +938,8 @@ else:
         print(f'\nSelecting for dimension {dim}...')
         file_path = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}", f'best_candidates_pool_summary_{dim}.txt')
         if hooks is not None:
-            selected_path = Path(args.LOG_SAVE_PATH)/f'dimension_{dim}'/'selected_candidate.json'
-            selected_sequence = json.loads(selected_path.read_text())['action']
+            selected_path = Path(args.LOG_SAVE_PATH)/f'dimension_{dim}'/'selected_candidate.pt'
+            selected_sequence = torch.load(selected_path, map_location='cpu', weights_only=False)['action']
         else:
             selected_sequence = select_operator_sequence(file_path, dim)
         if selected_sequence is None:
@@ -1079,7 +1112,7 @@ else:
 
 if hooks is not None:
     if args.STAGE1_ACTION == 'search':
-        selected = json.loads((hooks.OUT/'selected_candidate.json').read_text())
+        selected = torch.load(hooks.OUT/'selected_candidate.pt', map_location='cpu', weights_only=False)
         hooks.status(stage='search_complete', best_training_loss=selected['loss'])
     else:
         hooks.status(stage='integrated_complete', completed_epochs=TRAIN_EPOCHS_SECOND)

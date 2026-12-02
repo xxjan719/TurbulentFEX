@@ -35,6 +35,15 @@ import config
 
 # Import specific functions from ODE Parser
 args = config.parse_args()
+if args.params_name == 'perturbed_cascade':
+    log_device = args.DEVICE if torch.cuda.is_available() and args.DEVICE != 'cpu' else 'cpu'
+    if log_device == 'auto':
+        log_device = 'cuda:0'
+    log_case = (Path(args.CASE_DIR).expanduser().resolve() if args.CASE_DIR else
+                config.case_directory(config.DIR_TRIAD, args.params_name, log_device,
+                                      args.PERTURB_EPSILON, args.SEED))
+    log_choice = args.STAGE2_CHOICE or 'menu'
+    config.record_console(log_case/f'noise_{args.NOISE_LEVEL}'/f'log_stage2_{log_choice}_{args.NOISE_LEVEL}.txt')
 torch.manual_seed(args.SEED)
 np.random.seed(args.SEED)
 print("\n"+ "="*60)

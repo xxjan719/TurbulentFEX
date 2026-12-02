@@ -15,13 +15,8 @@ try:
     from .FEX import FEX_model_ground_truth_equipart,FEX_model_learned
 except:
     from FEX import FEX_model_ground_truth_equipart,FEX_model_learned
-# Add FAISS imports for CPU-based nearest neighbor search
-import faiss
-    # FAISS_AVAILABLE = True
-    # print("FAISS successfully imported for CPU-based nearest neighbor search")
-# except ImportError:
-    # print("Warning: FAISS not available. Install with: pip install faiss-cpu")
-    # FAISS_AVAILABLE = False
+# Only process_chunk uses FAISS. Import it there so the FEX and PyTorch
+# neighbor-search workflows do not require a compatible FAISS installation.
 
 def cond_alpha(t,dt): # in the training paper: it should be related to  b(\tau) in formula (3.1)
     return 1-t+dt
@@ -403,7 +398,15 @@ def process_chunk_faiss_cpu(it_n_index, it_size_x0train, short_size, x_sample, x
     
     
 def process_chunk(it_n_index, it_size_x0train, short_size,x_sample, x0_train, train_size,x_dim=3):
-    
+    try:
+        import faiss
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            'The GPU-FAISS process_chunk routine requires a working FAISS build '
+            'compatible with the installed NumPy version. Stage I and '
+            'process_chunk_faiss_cpu use no FAISS; the latter uses PyTorch.'
+        ) from exc
+
     x0_train_index_initial = np.empty((train_size, short_size ), dtype=int)
     gpu = faiss.StandardGpuResources()  # Initialize GPU resources each time
     index = faiss.IndexFlatL2(x_dim)  # Create a FAISS index for exact searches

@@ -67,17 +67,82 @@ python src/2stage_stochastic_time_independent.py --params_name perturbed_cascade
 
 Stage II retains choices 1 (SRAN), 2 (VAE), 3 (TFDM), and 4 (evaluation).
 Add `--STAGE2_CHOICE 1`, `2`, `3`, or `4` for noninteractive execution.
-The existing Slurm scripts are `src/slurm/srun_perturbed_cascade.sh` and
-`src/slurm/srun_perturbed_cascade_stage2.sh`; submit Stage II after Stage I completes.
+The Slurm array indexes **dimensions 1, 2, and 3**, all with **seed 1234**.
+Prepare the shared dataset once, run the three searches, then fit the three
+equations together and run one time-independent Stage-II job. From the repository
+root, submit the dependency chain:
+
+```bash
+prep_job=$(sbatch --parsable --array=1 src/slurm/srun_perturbed_cascade.sh prepare)
+search_job=$(sbatch --parsable --dependency=afterok:"$prep_job" src/slurm/srun_perturbed_cascade.sh search)
+fit_job=$(sbatch --parsable --array=1 --dependency=afterok:"$search_job" src/slurm/srun_perturbed_cascade.sh integrate)
+stage2_job=$(sbatch --parsable --dependency=afterok:"$fit_job" src/slurm/srun_perturbed_cascade_stage2.sh)
+sbatch --dependency=afterok:"$stage2_job" src/slurm/srun_perturbed_cascade_feedback.sh
+```
+
+The `search` mode defaults to `--array=1-3`; task ID is passed directly to
+`--TRAIN_WORKING_DIM`. The `prepare` and `integrate` modes each use only task 1.
+Stage II is a single job with no array because it models all three components
+together. The integration job also exports the final expressions and evaluates
+the drift. No search task performs joint fitting or starts Stage II.
+The feedback job runs once after baseline Stage II, then retrains/evaluates
+time-independent Stage II using the corrected expressions.
+Use this same code and output directory when resuming an interrupted task.
+For example, `sbatch --array=2 src/slurm/srun_perturbed_cascade.sh search` resumes
+dimension 2. If an upstream job fails or times out, resubmit the affected jobs
+and queue downstream jobs against the new successful job IDs.
 The original FEX tree, training settings, and other regimes' workflows are retained.
-The perturbed-cascade Slurm job generates 1,000 trajectories per seed on
+The perturbed-cascade preparation job generates one shared set of 1,000 trajectories on
 `t = 0–10` with `dt = 0.01` (1,000 simulation steps, 1,001 stored states).
 It fits on 700 finite trajectories and splits the remainder equally between
 validation and test sets. Search remains 20 rounds with 200 trees per round
 for each of dimensions 1–3, followed by 50,000 integrated fitting epochs.
 Outputs use the usual CPU/GPU Results tree, with an additional
-`perturbed_cascade/epsilon_0.2/seed_1234` directory to isolate replicates.
+`perturbed_cascade/epsilon_0.2/seed_1234` directory for this experiment.
 Use `--CASE_DIR` for a custom seed directory, or the same `OUTPUT_ROOT` for both Slurm scripts.
+Human-readable records are saved in `seed_1234/noise_1.0/`, matching the existing
+cases' filenames:
+
+- `log_dimension_1_1.0.txt`, `log_dimension_2_1.0.txt`, `log_dimension_3_1.0.txt`
+- `best_candidates_pool_summary_1.txt`, `_2.txt`, `_3.txt`
+- `final_expressions.txt` (also under `deter1000/`)
+- `log_prepare_1.0.txt`, `log_integrated_1.0.txt`, `log_evaluate_1.0.txt`
+- `record_dimension_1_1.0.txt` (and dimensions 2/3), `record_integrated_1.0.txt`
+- `data_record.txt`, `experiment_record.txt`, `evaluation.txt`
+- `log_stage2_1_1.0.txt` through `log_stage2_4_1.0.txt`, `stage2_input_record.txt`
+
+Text logs append on restart and capture print output, logging messages, and
+runtime errors. Slurm `.out` files receive the full live output, including stderr;
+the sequential `--STAGE1_ACTION all` command also forwards every child's output.
+Resume/provenance information is kept in `.pt` checkpoints. New runs do not write
+JSON reports. Existing legacy JSON metadata can still be read where needed.
+
+Feedback defaults to the trained **TFDM** model and 100,000 raw generated residual
+increments. It estimates covariance from those samples, refits the recovered
+expression coefficients on the saved Stage-I training trajectories, and retains
+all recovered terms. For perturbed cascade, quadratic-only conservation/skew
+constraints, pruning and time-frequency tuning are disabled. This is the existing
+expanded-basis coefficient refit, not a new FEX tree search or insertion of the true
+rational perturbation. No ground-truth covariance matching is used in feedback.
+
+The new `src/slurm/srun_perturbed_cascade_feedback.sh` creates
+`epsilon_0.2/feedback_round_1/seed_1234/`. Its `noise_1.0/` contains the corrected
+`final_expressions.txt`, the Stage-II copy under `deter1000/`, and
+`feedback_finished_finite_expression.txt` with both the original and corrected
+expressions. The original dataset is linked into this new case; stochastic caches,
+models, logs and figures are generated there from scratch, preserving the baseline.
+`feedback_report.txt` records the refit and the learned covariance. The feedback log
+is `log_feedback_TFDM_1.0.txt` in the input case's `noise_1.0/`, also printed in Slurm
+output. The normal Stage-II plotting conventions are unchanged.
+
+Set `FEEDBACK_MODEL=SRAN` or `VAE` to select another already-trained model, or leave
+the default `TFDM`. The rerun defaults to `STAGE2_CHOICES="1 2 3 4"`.
+`RESIDUAL_SAMPLES` defaults to 20000 and must match the baseline model folder.
+The same feedback job can be resubmitted after interruption: completed feedback
+is reused only if its input signatures match, and Stage II keeps its existing
+cache/retraining behavior. Incomplete feedback outputs require a new `FEEDBACK_ROUND`.
+For a second feedback cycle, set `FEEDBACK_ROUND=2` and
+`FEEDBACK_INPUT_CASE_DIR` to the completed first round's `seed_1234` directory.
 Source manifests reject resumes across code changes; runs created before this
 consolidation need a fresh output directory. Existing saved results are retained.
 

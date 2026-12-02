@@ -17,5 +17,6 @@ turbulentfex_env/*
 src/slurm/*
 !src/slurm/srun_perturbed_cascade.sh
 !src/slurm/srun_perturbed_cascade_stage2.sh
+!src/slurm/srun_perturbed_cascade_feedback.sh
 archive/*
 src/Example/Tree_structure.pdf

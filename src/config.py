@@ -468,6 +468,105 @@ __all__ = [
 ]
 
 
+def format_record(values, indent=0):
+    """Readable nested key/value records, without JSON punctuation."""
+    lines = []
+    for key, value in values.items():
+        label = str(key).replace('_', ' ')
+        if isinstance(value, dict):
+            lines.append(' ' * indent + label + ':')
+            lines.append(format_record(value, indent + 2).rstrip())
+        else:
+            lines.append(' ' * indent + f'{label}: {value}')
+    return '\n'.join(lines) + '\n'
+
+
+def write_record(path, values):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    temporary.write_text(format_record(values), encoding='utf-8')
+    temporary.replace(path)
+
+
+def save_record_checkpoint(path, values):
+    """Machine-readable resume metadata stays in checkpoint files."""
+    import torch
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    torch.save(values, temporary)
+    temporary.replace(path)
+
+
+def load_record_checkpoint(path, legacy_json=None):
+    import torch
+    if Path(path).is_file():
+        return torch.load(path, map_location='cpu', weights_only=True)
+    if legacy_json is not None and Path(legacy_json).is_file():
+        return json.loads(Path(legacy_json).read_text())
+    return None
+
+
+_console_record = None
+
+
+def close_console_record():
+    global _console_record
+    if _console_record is not None:
+        stdout, stderr, stream = _console_record
+        sys.stdout, sys.stderr = stdout, stderr
+        stream.flush()
+        stream.close()
+        _console_record = None
+
+
+def record_console(path):
+    """Append stdout AND stderr to a text record while retaining live output."""
+    import atexit
+    import datetime
+    import shlex
+    import threading
+    global _console_record
+    close_console_record()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open('a', encoding='utf-8', buffering=1)
+    lock = threading.RLock()
+    stdout, stderr = sys.stdout, sys.stderr
+
+    class RecordStream:
+        def __init__(self, terminal):
+            self.terminal = terminal
+
+        def write(self, message):
+            with lock:
+                result = self.terminal.write(message)
+                stream.write(message)
+                stream.flush()
+                self.terminal.flush()
+                return result
+
+        def flush(self):
+            with lock:
+                self.terminal.flush()
+                if not stream.closed:
+                    stream.flush()
+
+        def __getattr__(self, name):
+            return getattr(self.terminal, name)
+
+    _console_record = (stdout, stderr, stream)
+    sys.stdout, sys.stderr = RecordStream(stdout), RecordStream(stderr)
+    atexit.register(close_console_record)
+    print('\n' + '=' * 60)
+    print('RUN START:', datetime.datetime.now().astimezone().isoformat())
+    print('COMMAND:', shlex.join(sys.argv))
+    print('TEXT LOG:', path)
+    print('=' * 60, flush=True)
+    return path
+
+
 # Shared Stage-I / time-independent Stage-II result paths and provenance.
 @dataclass(frozen=True)
 class PerturbedStage2Paths:
@@ -533,10 +632,11 @@ def resolve_perturbed_stage2(triad_root, epsilon, seed, noise_level=1.0, case_di
         raise FileNotFoundError(
             f'Stage-I expressions missing: {canonical}. Finish Stage I first or set --CASE_DIR.'
         )
-    for name in ('experiment_manifest.json', 'data_manifest.json'):
+    for name, legacy in (('experiment_checkpoint.pt', 'experiment_manifest.json'),
+                         ('data_checkpoint.pt', 'data_manifest.json')):
         path = selected / name
-        if path.is_file():
-            metadata = json.loads(path.read_text())
+        metadata = load_record_checkpoint(path, selected / legacy)
+        if metadata is not None:
             if metadata.get('seed', seed) != seed or metadata.get('epsilon', epsilon) != epsilon:
                 raise ValueError(f'Stage-I metadata does not match epsilon/seed: {path}')
     return PerturbedStage2Paths(selected, noise, dataset, expressions)
@@ -559,13 +659,13 @@ def check_stage2_inputs(paths, epsilon, seed, noise_level):
         noise_level=noise_level, expressions=str(paths.expressions),
         expression_sha256=hashlib.sha256(paths.expressions.read_bytes()).hexdigest(),
         dataset=str(paths.dataset))
-    target = paths.noise_dir / 'stage2_input_manifest.json'
-    if target.exists() and json.loads(target.read_text()) != provenance:
+    target = paths.noise_dir / 'stage2_input_checkpoint.pt'
+    previous = load_record_checkpoint(target, paths.noise_dir / 'stage2_input_manifest.json')
+    if previous is not None and previous != provenance:
         raise ValueError('Stage-II assets were created from different Stage-I inputs. Use a fresh case directory for this refit.')
     paths.noise_dir.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix('.tmp')
-    temporary.write_text(json.dumps(provenance, indent=2) + '\n')
-    temporary.replace(target)
+    save_record_checkpoint(target, provenance)
+    write_record(paths.noise_dir / 'stage2_input_record.txt', provenance)
 
 
 # =============================================================================
