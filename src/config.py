@@ -3,6 +3,11 @@ import argparse
 import pkg_resources
 import subprocess
 import shutil
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
 
 warnings.filterwarnings('ignore')
 
@@ -234,9 +239,21 @@ class Config:
                             help = 'Model to use')
         # Case selection
         parser.add_argument('--params_name', type=str, 
-                            choices = ['cascade', 'equipart','dual_cascade','periodic_cascade','random_cascade','random_cascade_deterministic'],
+                            choices = ['cascade', 'perturbed_cascade', 'equipart','dual_cascade','periodic_cascade','random_cascade','random_cascade_deterministic'],
                             default='equipart',
                             help='Case to use')
+        parser.add_argument('--PERTURB_EPSILON', type=float, default=0.2,
+                            help='Rational coupling perturbation for perturbed_cascade (default: 0.2).')
+        parser.add_argument('--CASE_DIR', type=str, default=None,
+                            help='Perturbed-cascade seed directory when it is not the standard Results tree (optional).')
+        parser.add_argument('--STAGE2_CHOICE', choices=['1', '2', '3', '4'], default=None,
+                            help='Time-independent Stage II: 1=SRAN, 2=VAE, 3=TFDM, 4=evaluation; omit for menu.')
+        parser.add_argument('--STAGE1_ACTION', choices=['all', 'generate', 'search', 'integrate', 'evaluate', 'self-test'], default=None,
+                            help='Optional noninteractive perturbed-cascade workflow in the original Stage-I entry point.')
+        parser.add_argument('--STAGE1_SMOKE', action='store_true',
+                            help='Tiny infrastructure check for STAGE1_ACTION, not a scientific experiment.')
+        parser.add_argument('--STAGE1_THREADS', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', 4)),
+                            help='CPU threads for the noninteractive Stage-I workflow.')
         # Seed
         parser.add_argument('--SEED', type=int, 
                             default=1234,
@@ -449,6 +466,106 @@ __all__ = [
     'DIR_EQUIPART',
     'DIR_CASCADE',
 ]
+
+
+# Shared Stage-I / time-independent Stage-II result paths and provenance.
+@dataclass(frozen=True)
+class PerturbedStage2Paths:
+    case_dir: Path
+    noise_dir: Path
+    dataset: Path
+    expressions: Path
+
+
+def uses_cluster_results(device) -> bool:
+    """GPU runs use the same Results/Results1/Results tree as the other regimes."""
+    return str(device).startswith('cuda')
+
+
+def case_directory(triad_root, params_name, device, epsilon=0.2, seed=1234) -> Path:
+    base = Path(triad_root) / 'Results'
+    if uses_cluster_results(device):
+        base = base / 'Results1' / 'Results'
+    case = base / params_name
+    if params_name == 'perturbed_cascade':
+        eps = float(epsilon)
+        if not math.isfinite(eps) or eps < 0:
+            raise ValueError('PERTURB_EPSILON must be finite and nonnegative')
+        case = case / f'epsilon_{eps:g}' / f'seed_{int(seed)}'
+    return case
+
+
+def perturbed_epsilon_root(triad_root, device, epsilon) -> Path:
+    """Directory that contains ``seed_*`` folders for one epsilon."""
+    return case_directory(triad_root, 'perturbed_cascade', device, epsilon, seed=0).parent
+
+
+def noise_directory(case_dir, noise_level) -> Path:
+    return Path(case_dir) / f'noise_{noise_level}'
+
+
+def dataset_file(case_dir, noise_level) -> Path:
+    noise = noise_directory(case_dir, noise_level)
+    return noise / f'simulation_results_noise_{noise_level}.npz'
+
+
+def learned_expression_file(triad_root, params_name, device, noise_level, epsilon=0.2, seed=1234) -> Path:
+    case = case_directory(triad_root, params_name, device, epsilon, seed)
+    return noise_directory(case, noise_level) / 'deter1000' / 'final_expressions.txt'
+
+
+def resolve_perturbed_stage2(triad_root, epsilon, seed, noise_level=1.0, case_dir=None, device='cpu'):
+    """Locate the Stage-I case using the same tree Stage II uses for other regimes."""
+    if not math.isfinite(epsilon) or epsilon < 0:
+        raise ValueError('PERTURB_EPSILON must be finite and nonnegative')
+    if case_dir is not None:
+        selected = Path(case_dir).expanduser().resolve()
+    else:
+        selected = case_directory(triad_root, 'perturbed_cascade', device, epsilon, seed)
+    if selected.name.startswith('seed_') and selected.name != f'seed_{int(seed)}':
+        raise ValueError(f'CASE_DIR {selected} does not match --SEED {seed}')
+    noise = noise_directory(selected, noise_level)
+    dataset = dataset_file(selected, noise_level)
+    canonical = noise / 'deter1000' / 'final_expressions.txt'
+    legacy = noise / 'final_expressions.txt'
+    expressions = canonical if canonical.is_file() or not legacy.is_file() else legacy
+    if not expressions.is_file():
+        raise FileNotFoundError(
+            f'Stage-I expressions missing: {canonical}. Finish Stage I first or set --CASE_DIR.'
+        )
+    for name in ('experiment_manifest.json', 'data_manifest.json'):
+        path = selected / name
+        if path.is_file():
+            metadata = json.loads(path.read_text())
+            if metadata.get('seed', seed) != seed or metadata.get('epsilon', epsilon) != epsilon:
+                raise ValueError(f'Stage-I metadata does not match epsilon/seed: {path}')
+    return PerturbedStage2Paths(selected, noise, dataset, expressions)
+
+
+def check_perturbed_dataset(path, epsilon):
+    import numpy as np
+    if not Path(path).is_file():
+        raise FileNotFoundError(f'Stage-I dataset missing: {path}')
+    with np.load(path, allow_pickle=False) as data:
+        if 'perturb_epsilon' not in data or float(data['perturb_epsilon']) != epsilon:
+            raise ValueError(f'Dataset perturbation does not match epsilon={epsilon}: {path}')
+
+
+def check_stage2_inputs(paths, epsilon, seed, noise_level):
+    """Prevent reusing stochastic models/caches after changing the FEX expression."""
+    if paths.dataset.is_file():
+        check_perturbed_dataset(paths.dataset, epsilon)
+    provenance = dict(case='perturbed_cascade', epsilon=epsilon, seed=seed,
+        noise_level=noise_level, expressions=str(paths.expressions),
+        expression_sha256=hashlib.sha256(paths.expressions.read_bytes()).hexdigest(),
+        dataset=str(paths.dataset))
+    target = paths.noise_dir / 'stage2_input_manifest.json'
+    if target.exists() and json.loads(target.read_text()) != provenance:
+        raise ValueError('Stage-II assets were created from different Stage-I inputs. Use a fresh case directory for this refit.')
+    paths.noise_dir.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix('.tmp')
+    temporary.write_text(json.dumps(provenance, indent=2) + '\n')
+    temporary.replace(target)
 
 
 # =============================================================================

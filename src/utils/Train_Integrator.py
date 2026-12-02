@@ -55,7 +55,7 @@ class Body4TrainIntegrator:
         u3_flat = u3.reshape(-1, 1)
         
         # Determine which model to use based on params_name
-        if params_name in ['cascade', 'equipart', 'dual_cascade']:
+        if params_name in ['cascade', 'perturbed_cascade', 'equipart', 'dual_cascade']:
             # Use regular FEX for these cases - state variables only
             u_flat = torch.cat([u1_flat, u2_flat, u3_flat], dim=1)
             
@@ -128,4 +128,3 @@ if __name__ == "__main__":
     print("\nFEX_with_force (periodic_cascade):")
     print(f"Expression pred shape: {expression_pred_force.shape}")
     print(f"Label shape: {label_force.shape}")
-    

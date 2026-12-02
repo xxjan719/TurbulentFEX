@@ -7,6 +7,13 @@ try:
     from .constant import unary_ops, binary_ops
 except:
     from constant import unary_ops, binary_ops
+# Also support running this file directly from src/utils.
+if not __package__:
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import learned_expression_file
+
 # from .helper import weights_init
 # from .trainingstep import Body4TrainIntegrationArgs
 class FEX(nn.Module):
@@ -278,7 +285,10 @@ def FEX_model_learned(x,
              model_name =  'MC_triad',
              params_name = 'equipart',
              noise_level = 1.0,
-             device = 'CPU'):
+             device = 'CPU',
+             expression_file = None,
+             perturb_epsilon = 0.2,
+             seed = 1234):
     """
     Create learned FEX model by reading final expressions from file.
     
@@ -299,40 +309,21 @@ def FEX_model_learned(x,
     if x.shape[1] >= 4:
         t = x[:, 3:4].squeeze(-1)
     else:
-        t = torch.zeros_like(x1)
+        t = torch.zeros_like(x1) if torch.is_tensor(x1) else np.zeros_like(x1)
     
     # Construct path to final_expressions.txt
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def _expr_path(pname: str) -> str:
-        if str(device) == "cuda:0":
-            return os.path.join(
-                base_dir,
-                "Example",
-                model_name,
-                "Results",
-                "Results1",
-                "Results",
-                pname,
-                f"noise_{noise_level}",
-                "deter1000",
-                "final_expressions.txt",
-            )
-        return os.path.join(
-            base_dir,
-            "Example",
-            model_name,
-            "Results",
-            pname,
-            f"noise_{noise_level}",
-            "deter1000",
-            "final_expressions.txt",
-        )
+        triad_root = os.path.join(base_dir, "Example", model_name)
+        return os.fspath(learned_expression_file(
+            triad_root, pname, device, noise_level, perturb_epsilon, seed,
+        ))
 
-    expr_file = _expr_path(params_name)
+    expr_file = os.fspath(expression_file) if expression_file is not None else _expr_path(params_name)
     resolved_params = params_name
     # No deter1000 under ``random_cascade`` in this project; OU-forcing expressions live in ``random_cascade_deterministic``.
-    if not os.path.exists(expr_file) and params_name == "random_cascade":
+    if expression_file is None and not os.path.exists(expr_file) and params_name == "random_cascade":
         alt = _expr_path("random_cascade_deterministic")
         if os.path.exists(alt):
             expr_file = alt
@@ -342,7 +333,8 @@ def FEX_model_learned(x,
         raise FileNotFoundError(f"Final expressions file not found: {expr_file}")
 
     # Check if expressions are already cached for this configuration
-    cache_key = f"{model_name}_{resolved_params}_noise_{noise_level}"
+    stat = os.stat(expr_file)
+    cache_key = (os.path.realpath(expr_file), stat.st_mtime_ns, stat.st_size)
     if cache_key not in _expression_cache:
         # Read the expressions from file
         expressions = {}
@@ -415,6 +407,8 @@ def FEX_model_learned(x,
                 "np": np,
             }
             result = eval(expr_np, {"__builtins__": {}}, safe_dict)
+            # A constant recovered equation still needs one output per state.
+            result = np.broadcast_to(np.asarray(result), np.shape(x1_np))
             
             # Convert back to tensor if needed
             if hasattr(x1, 'detach'):

@@ -49,6 +49,32 @@ python 2stage_stochastic_time_independent.py
 Use the time-dependent or time-independent Stage-2 script according to your final discussion setup.  
 The discussion/test run generates the full set of discussion outputs, and the WSINDy workflow below is part of that same evaluation flow.
 
+### Perturbed cascade
+
+Perturbed cascade uses the same Stage-I and time-independent Stage-II entry points.
+Its batch orchestration and checkpoint helpers are inside `src/1stage_deterministic.py`;
+shared result-path and input checks are in `src/config.py`.
+
+From the repository root:
+
+```bash
+python src/1stage_deterministic.py --params_name perturbed_cascade \
+    --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0 --STAGE1_ACTION all
+python src/2stage_stochastic_time_independent.py --params_name perturbed_cascade \
+    --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0
+```
+
+Stage II retains choices 1 (SRAN), 2 (VAE), 3 (TFDM), and 4 (evaluation).
+Add `--STAGE2_CHOICE 1`, `2`, `3`, or `4` for noninteractive execution.
+The existing Slurm scripts are `src/slurm/srun_perturbed_cascade.sh` and
+`src/slurm/srun_perturbed_cascade_stage2.sh`; submit Stage II after Stage I completes.
+The original FEX tree, training settings, and other regimes' workflows are retained.
+Outputs use the usual CPU/GPU Results tree, with an additional
+`perturbed_cascade/epsilon_0.2/seed_1234` directory to isolate replicates.
+Use `--CASE_DIR` for a custom seed directory, or the same `OUTPUT_ROOT` for both Slurm scripts.
+Source manifests reject resumes across code changes; runs created before this
+consolidation need a fresh output directory. Existing saved results are retained.
+
 ## WSINDy workflow (included in discussion/evaluation)
 
 `comparison_wsindy.py` fits WSINDy on MC-triad bundles and can produce side-by-side diagnostics and rollout plots.

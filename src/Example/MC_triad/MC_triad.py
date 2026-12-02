@@ -16,7 +16,7 @@ random.seed(SEED)
 
 
 def params_init(case_name = None,
-               sample:int=50)->dict:
+               sample:int=50, perturb_epsilon:float=0.2)->dict:
     # initializing the settings
     params = {
         'MC': sample,  # number of Monte Carlo simulations (50,000)
@@ -40,7 +40,7 @@ def params_init(case_name = None,
         params['tmM'] = np.zeros((params['Nt'],3))
 
         params['namefig'] = 'equipart'
-    elif case_name == 'cascade': # energy cascade
+    elif case_name in ('cascade', 'perturbed_cascade'): # energy cascade
         # System matrices
         params['L'] = np.zeros((3,3))
         params['G'] = np.diag([1,2,2])
@@ -53,7 +53,11 @@ def params_init(case_name = None,
         params['tmS'] = np.zeros(params['Nt'])
         params['tmM'] = np.zeros((params['Nt'],3))
 
-        params['namefig'] = 'cascade'
+        params['namefig'] = case_name
+        if case_name == 'perturbed_cascade':
+            if not np.isfinite(perturb_epsilon) or perturb_epsilon < 0:
+                raise ValueError('PERTURB_EPSILON must be finite and nonnegative')
+            params['perturb_epsilon'] = float(perturb_epsilon)
     
     elif case_name == 'dual_cascade': # dual energy cascade
         # System matrices
@@ -171,6 +175,18 @@ def params_init(case_name = None,
 
 
 
+def nonlinear_triad_drift(params, u):
+    """Original triad coupling, optionally with an energy-preserving rational perturbation."""
+    result = Buu(params['B'], u, u)
+    epsilon = params.get('perturb_epsilon', 0.0)
+    if epsilon:
+        u1, u2, u3 = u[..., 0], u[..., 1], u[..., 2]
+        r = u1**2 / (1.0 + u1**2)
+        result[..., 1] += epsilon * r * u1 * u3
+        result[..., 2] -= epsilon * r * u1 * u2
+    return result
+
+
 def MC_triad_direct(params, m0, var0, method = 'RK4', noise_level = 1.0):
     MC = params['MC']
     Dt = params['Dt'] # time step size
@@ -217,15 +233,15 @@ def MC_triad_direct(params, m0, var0, method = 'RK4', noise_level = 1.0):
         print("Time step:", i)
         t = i* Dt
         if method == 'Euler':
-            u = u + Dt * ((L @ u.T).T - u @ G + Buu(B, u, u) + np.ones((MC, 1)) * params['tmM'][i - 1, :])
+            u = u + Dt * ((L @ u.T).T - u @ G + nonlinear_triad_drift(params, u) + np.ones((MC, 1)) * params['tmM'][i - 1, :])
         elif method == 'RK4':
-            k1 = (L @ u.T).T - u @ G + Buu(B, u, u) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
+            k1 = (L @ u.T).T - u @ G + nonlinear_triad_drift(params, u) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
             u1 = u + 0.5 * Dt * k1
-            k2 = (L @ u1.T).T - u1 @ G + Buu(B, u1, u1) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
+            k2 = (L @ u1.T).T - u1 @ G + nonlinear_triad_drift(params, u1) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
             u2 = u + 0.5 * Dt * k2
-            k3 = (L @ u2.T).T - u2 @ G + Buu(B, u2, u2) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
+            k3 = (L @ u2.T).T - u2 @ G + nonlinear_triad_drift(params, u2) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
             u3 = u + Dt * k3
-            k4 = (L @ u3.T).T - u3 @ G + Buu(B, u3, u3) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
+            k4 = (L @ u3.T).T - u3 @ G + nonlinear_triad_drift(params, u3) + np.ones((MC, 1)) * params['tmM'][i - 1, :]
             u = u + Dt * (k1 / 6 + k2 / 3 + k3 / 3 + k4 / 6)
         else:
             raise ValueError("Unknown method: {}".format(method))

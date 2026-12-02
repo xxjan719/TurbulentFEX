@@ -7,7 +7,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import *
 from Example.MC_triad.MC_triad import params_init, MC_triad_direct, MC_triad_initial_value
-from config import DIR_EXAMPLE, DIR_TRIAD,create_main_parser
+from config import DIR_TRIAD, create_main_parser, case_directory
 import torch
 import torch.nn as nn
 import math
@@ -15,31 +15,427 @@ import numpy as np
 import random
 import logging
 import sympy as sp
+from pathlib import Path
+import json
+import hashlib
+import signal
+import subprocess
+import time
+
+class Stage1Runtime:
+    """Progress and checkpoint state for the native Stage-I training loops."""
+
+    def __init__(self, out):
+        self.START = time.monotonic()
+        self.OUT = Path(out)
+        self.OUT.mkdir(parents=True, exist_ok=True)
+
+    def status(self, **values):
+        values.update(pid=os.getpid(), updated_unix=time.time(), elapsed_seconds=time.monotonic() - self.START)
+        path = self.OUT / 'progress.json'
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(values, indent=2) + '\n')
+        tmp.replace(path)
+
+    def save_atomic(self, obj, path):
+        path = Path(path)
+        tmp = path.with_suffix('.tmp')
+        torch.save(obj, tmp)
+        tmp.replace(path)
+
+    def candidate_dict(self, candidate):
+        return dict(score=float(candidate.score), loss=float(candidate.loss), action=candidate.action, expression=candidate.get_expression(), state_dict=candidate.model.state_dict())
+
+    def restore_candidates(self, records, FEX, Candidate, device):
+        result = []
+        for record in records:
+            model = FEX(torch.tensor(record['action'], dtype=torch.int, device=device), dim=3).to(device)
+            model.load_state_dict(record['state_dict'])
+            result.append(Candidate(torch.tensor(record['score'], device=device), model, record['loss'], record['action'], record['expression']))
+        return result
+
+    def resume_search(self, pool, best, controller, optimizer, FEX, Candidate):
+        path = self.OUT / 'search_checkpoint.pt'
+        if not path.exists():
+            return 0
+        saved = torch.load(path, map_location='cpu', weights_only=False)
+        device = next(controller.parameters()).device
+        pool.candidates = self.restore_candidates(saved['pool'], FEX, Candidate, device)
+        pool.top_score_threshold = saved['threshold']
+        best.extend(self.restore_candidates(saved['best'], FEX, Candidate, device))
+        controller.load_state_dict(saved['controller'])
+        optimizer.load_state_dict(saved['optimizer'])
+        np.random.set_state(saved['numpy_rng'])
+        torch.set_rng_state(saved['torch_rng'])
+        if device.type == 'cuda' and saved.get('cuda_rng') is not None:
+            torch.cuda.set_rng_state_all(saved['cuda_rng'])
+        return saved['completed_explorations']
+
+    def save_search(self, pool, best, controller, optimizer, completed):
+        self.save_atomic(dict(pool=[self.candidate_dict(c) for c in pool], best=[self.candidate_dict(c) for c in best], threshold=float(pool.top_score_threshold), controller=controller.state_dict(), optimizer=optimizer.state_dict(), numpy_rng=np.random.get_state(), torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None, completed_explorations=completed), self.OUT / 'search_checkpoint.pt')
+        self.status(stage='search', completed_explorations=completed, best_training_loss=min((float(c.loss) for c in pool)))
+
+    def save_selected(self, candidate):
+        self.save_atomic(self.candidate_dict(candidate), self.OUT / 'selected_candidate.pt')
+        (self.OUT / 'selected_candidate.json').write_text(json.dumps(dict(action=candidate.action, loss=float(candidate.loss), expression=candidate.get_expression()), indent=2) + '\n')
+        self.status(stage='search_complete', best_training_loss=float(candidate.loss))
+
+    def resume_integrated(self, models, optimizer, loss_history, coefficient_history):
+        path = self.OUT / 'integrated_checkpoint.pt'
+        if not path.exists():
+            return 0
+        saved = torch.load(path, map_location='cpu', weights_only=False)
+        for (key, model) in models.items():
+            model.load_state_dict(saved['models'][key]['state_dict'])
+        optimizer.load_state_dict(saved['optimizer'])
+        loss_history.extend(saved['loss_history'])
+        coefficient_history.clear()
+        coefficient_history.update(saved['coefficient_history'])
+        return saved['completed_epochs']
+
+    def save_integrated(self, models, optimizer, completed, loss_history, coefficient_history, loss):
+        self.save_atomic(dict(models={key: dict(action=model.op_seq.tolist(), state_dict=model.state_dict()) for (key, model) in models.items()}, optimizer=optimizer.state_dict(), completed_epochs=completed, loss_history=loss_history, coefficient_history=coefficient_history), self.OUT / 'integrated_checkpoint.pt')
+        self.status(stage='integrated_training', completed_epochs=completed, loss=float(loss))
+
+
+REPO = Path(__file__).resolve().parents[1]
+EPSILON = .2
+SEEDS = [1234, 2345, 3456]
+
+
+class StopRequested(Exception):
+    """Leave subprocess.wait before waiting again during signal cleanup."""
+
+
+def write_json(path, obj):
+    path = Path(path)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(obj, indent=2, default=str)+'\n')
+    tmp.replace(path)
+
+
+def setup_imports():
+    sys.path.insert(0, str(REPO/'src'))
+    import torch
+    from Example.MC_triad import MC_triad as triad
+    from utils.FEX import FEX
+    return triad, FEX
+
+
+def perturbation(u):
+    out = np.zeros_like(u)
+    r = u[..., 0]**2/(1+u[..., 0]**2)
+    out[..., 1] = r*u[..., 0]*u[..., 2]
+    out[..., 2] = -r*u[..., 0]*u[..., 1]
+    return out
+
+
+def truth(u, epsilon=None):
+    epsilon = EPSILON if epsilon is None else epsilon
+    a, b, c = u.T
+    out = np.column_stack((-a+2*b*c, -2*b-a*c, -2*c-a*b))
+    return out+epsilon*perturbation(u)
+
+
+def dataset_path(folder):
+    """Same relative dataset path used by cascade, equipart, and the other regimes."""
+    return folder/'noise_1.0'/'simulation_results_noise_1.0.npz'
+
+
+def generate(root, seed, smoke=False, trajectories=10000):
+    triad, _ = setup_imports()
+    folder = root/f'seed_{seed}'
+    target = dataset_path(folder)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        with np.load(target) as bundle:
+            if 'perturb_epsilon' not in bundle or float(bundle['perturb_epsilon']) != EPSILON:
+                raise ValueError(f'Cached dataset does not match epsilon={EPSILON}: {target}')
+        return
+    np.random.seed(seed)
+    params = triad.params_init('perturbed_cascade', sample=100 if smoke else trajectories,
+                              perturb_epsilon=EPSILON)
+    if smoke:
+        params.update(T=.2, Nt=20, tmM=np.zeros((20, 3)), tmS=np.zeros(20))
+    m0, var0 = triad.MC_triad_initial_value()
+    output = triad.MC_triad_direct(params, m0, var0, method='Euler', noise_level=1.)
+    names = ('dataset','mean_MC','cov_MC','moment3_MC','moment3_MC_norm','Energy_MC','Energy_dyn')
+    temporary = folder/'simulation_results_noise_1.0.tmp.npz'
+    np.savez(temporary, perturb_epsilon=EPSILON, **dict(zip(names, output)))
+    temporary.replace(target)
+    valid = np.isfinite(output[0]).all(axis=(1, 2))
+    write_json(folder/'data_manifest.json', dict(case='perturbed_cascade', epsilon=EPSILON,
+        seed=seed, shape=output[0].shape, finite_trajectories=int(valid.sum()),
+        invalid_trajectories=int((~valid).sum()), dt=.01, horizon=params['T'],
+        generator='Native MC_triad_direct Euler, params_name=perturbed_cascade',
+        initial_mean=m0.tolist(), initial_variance=var0.tolist(), diffusion=params['SS'].tolist()))
+
+
+def quadratic_features(x):
+    a,b,c = x.T
+    return np.column_stack((np.ones(len(x)),a,b,c,a*a,b*b,c*c,a*b,a*c,b*c))
+
+
+def evaluate(root, seed):
+    triad, FEX = setup_imports()
+    import torch
+    import sympy as sp
+    folder = root/f'seed_{seed}'
+    if (folder/'evaluation.json').exists():
+        return
+    saved = torch.load(folder/'integrated/integrated_checkpoint.pt', map_location='cpu', weights_only=False)
+    models = []
+    for i in range(1,4):
+        record = saved['models'][str(i)]
+        model = FEX(torch.tensor(record['action'], dtype=torch.int), dim=3)
+        model.load_state_dict(record['state_dict'])
+        model.eval()
+        models.append(model)
+    @torch.no_grad()
+    def learned(x):
+        state = torch.as_tensor(x, dtype=torch.float32)
+        return torch.cat([model(state) for model in models], dim=1).numpy().astype(float)
+    with np.load(dataset_path(folder)) as bundle:
+        data = bundle['dataset']
+    data = data[np.isfinite(data).all(axis=(1,2))]
+    training = np.load(folder/'training_indices.npy')
+    test = np.load(folder/'test_indices.npy')
+    G = np.zeros((10,10)); g = np.zeros((10,3))
+    for start in range(0,len(training),100):
+        d = data[training[start:start+100]]
+        x = d[:,:,:-1].transpose(0,2,1).reshape(-1,3)
+        y = ((d[:,:,1:]-d[:,:,:-1])/.01).transpose(0,2,1).reshape(-1,3)
+        X = quadratic_features(x)
+        G += X.T@X; g += X.T@y
+    quadratic = np.linalg.lstsq(G,g,rcond=None)[0]
+    np.save(folder/'quadratic_baseline_coefficients.npy', quadratic)
+    errors = {name:np.zeros(3) for name in ['fex','refitted_quadratic','unperturbed']}
+    denominator = np.zeros(3); perturb_size = np.zeros(3); count = 0
+    failures = {name:0 for name in errors}
+    for start in range(0,len(test),20):
+        x = data[test[start:start+20],:,:-1].transpose(0,2,1).reshape(-1,3)
+        target = truth(x)
+        predictions = dict(fex=learned(x), refitted_quadratic=quadratic_features(x)@quadratic,
+                           unperturbed=truth(x,0))
+        denominator += np.sum(target**2,axis=0)
+        perturb_size += np.sum((target-predictions['unperturbed'])**2,axis=0)
+        for name, pred in predictions.items():
+            failures[name] += int(np.count_nonzero(~np.isfinite(pred).all(1)))
+            errors[name] += np.sum((pred-target)**2,axis=0)
+        count += len(x)
+    report = dict(seed=seed, epsilon=EPSILON, test_trajectories=len(test), test_states=count,
+        epochs_completed=saved['completed_epochs'], models={},
+        interpretation='Held-out analytic drift is used only for evaluation, never FEX training or selection.')
+    for name, err in errors.items():
+        report['models'][name] = dict(rmse_per_equation=np.sqrt(err/count).tolist(),
+            relative_l2_per_equation=np.sqrt(err/denominator).tolist(),
+            relative_l2=float(np.sqrt(err.sum()/denominator.sum())),
+            error_over_perturbation=float(np.sqrt(err.sum()/perturb_size.sum())),
+            nonfinite_test_states=failures[name])
+    # Save exact, unrounded expression from the actual original FEX parameter tree.
+    xs=sp.symbols('x1 x2 x3')
+    unary=[lambda x:sp.Integer(0),lambda x:sp.Integer(1),lambda x:x,
+           lambda x:x**2,lambda x:x**3,lambda x:x**4,sp.exp,sp.sin,sp.cos]
+    def scalar(value): return sp.Float(float(value.detach()),17)
+    expressions=[]
+    for model in models:
+        linear=sum(scalar(model.linear_a[j])*xs[j]+scalar(model.linear_b[j]) for j in range(3))
+        nonlinear=sp.Integer(1)
+        for j in range(3):
+            a,b=model.nonlinear_a[j],model.nonlinear_b[j]
+            ops=model.op_seq[j*4:j*4+4].tolist()
+            left=scalar(a[0])*unary[ops[0]](xs[j])+scalar(b[0])
+            right=scalar(a[1])*unary[ops[2]](xs[j])+scalar(b[1])
+            inner=(left+right,left-right,left*right)[ops[1]]
+            nonlinear*=scalar(a[2])*unary[ops[3]](inner)+scalar(b[2])
+        expressions.append(linear+nonlinear)
+    # Verify serialized expression agrees with the trained FEX class, not a surrogate.
+    probe=data[test[:min(10,len(test))],:,0]
+    symbolic=np.column_stack([np.asarray(sp.lambdify(xs,expr,'numpy')(*probe.T))+np.zeros(len(probe)) for expr in expressions])
+    np.testing.assert_allclose(symbolic,learned(probe),rtol=1e-4,atol=1e-4)
+    expression_body = '\n'.join(f'dimension_{i+1}: {sp.sstr(expr)}' for i, expr in enumerate(expressions))+'\n'
+    (folder/'final_expressions_full_precision.txt').write_text('Full-precision original FEX trees:\n'+expression_body)
+    # Stage II reads this path for every regime, including perturbed_cascade.
+    shared = 'Final Expressions After Training:\n'+'='*50+'\n'+expression_body
+    noise_dir = folder/'noise_1.0'
+    deter_dir = noise_dir/'deter1000'
+    deter_dir.mkdir(parents=True, exist_ok=True)
+    (noise_dir/'final_expressions.txt').write_text(shared)
+    (deter_dir/'final_expressions.txt').write_text(shared)
+    write_json(folder/'evaluation.json', report)
+    print(json.dumps(report,indent=2),flush=True)
+
+
+def run_stage1_batch(settings):
+    """Called by 1stage_deterministic.py; workers call that same file directly."""
+    global EPSILON
+    from types import SimpleNamespace
+    args = SimpleNamespace(command=settings.STAGE1_ACTION, seed=settings.SEED,
+        smoke=settings.STAGE1_SMOKE, epsilon=settings.PERTURB_EPSILON,
+        device=settings.DEVICE, threads=settings.STAGE1_THREADS)
+    if not np.isfinite(args.epsilon) or args.epsilon < 0 or args.threads < 1:
+        raise ValueError('epsilon must be finite and nonnegative; threads must be positive')
+    EPSILON = args.epsilon
+    case = (Path(settings.CASE_DIR).expanduser().resolve() if settings.CASE_DIR else
+            case_directory(REPO/'src/Example/MC_triad', 'perturbed_cascade', args.device, EPSILON, args.seed))
+    if case.name != f'seed_{args.seed}':
+        raise ValueError(f'CASE_DIR must end in seed_{args.seed}: {case}')
+    root = case.parent
+    if args.command=='self-test':
+        rng=np.random.default_rng(10);u=rng.normal(size=(1000,3))
+        assert np.max(np.abs(np.sum(u*perturbation(u),axis=1)))<1e-12
+        from numpy.testing import assert_allclose
+        triad,_=setup_imports();p=triad.params_init('cascade')
+        assert_allclose(truth(u,0),-u@p['G']+triad.Buu(p['B'],u,u),rtol=1e-14,atol=1e-14)
+        assert np.max(np.linalg.norm(EPSILON*perturbation(u),axis=1)-EPSILON*np.linalg.norm(triad.Buu(p['B'],u,u),axis=1))<=1e-12
+        pp=triad.params_init('perturbed_cascade',perturb_epsilon=EPSILON)
+        assert_allclose(truth(u),-u@pp['G']+triad.nonlinear_triad_drift(pp,u),rtol=1e-14,atol=1e-14)
+        print('Passed energy preservation, original cascade equivalence, perturbation bound.')
+        return
+    root.mkdir(parents=True,exist_ok=True)
+    status_path=root/(f'status_seed_{args.seed}.json' if args.seed is not None else 'status.json')
+    if args.command in ['generate','evaluate']:
+        if args.seed is None: raise ValueError('--seed is required')
+        if args.command=='generate': generate(root,args.seed,args.smoke,settings.SIM_TRAJECTORIES)
+        else: evaluate(root,args.seed)
+        return
+    seeds=[args.seed] if args.seed is not None else SEEDS
+    env=os.environ.copy()
+    env.update(MPLCONFIGDIR=str(root/'mpl_cache'),XDG_CACHE_HOME=str(root/'cache'),
+               OPENBLAS_NUM_THREADS=str(args.threads),OMP_NUM_THREADS=str(args.threads),PYTHONUNBUFFERED='1')
+    # Per-seed manifests make array jobs independent and prevent incompatible resumes.
+    sources=['src/1stage_deterministic.py','src/config.py','src/utils/FEX.py',
+             'src/utils/controller.py','src/utils/Sampler.py','src/utils/Pool.py',
+             'src/utils/Train_Integrator.py','src/utils/constant.py','src/utils/helper.py',
+             'src/Example/MC_triad/MC_triad.py']
+    hashes={p:hashlib.sha256((REPO/p).read_bytes()).hexdigest() for p in sources}
+    for seed in seeds:
+        folder=root/f'seed_{seed}';folder.mkdir(exist_ok=True)
+        manifest_path=folder/'experiment_manifest.json'
+        manifest=dict(seed=seed,epsilon=EPSILON,smoke=args.smoke,source_sha256=hashes,
+                      settings=vars(settings))
+        if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+            raise ValueError(f'Existing experiment settings/source differ; choose a new --CASE_DIR: {folder}')
+        write_json(manifest_path,manifest)
+    # Keep every shared CLI setting; only select the action/dimension per child.
+    base_command = [sys.executable, str(REPO/'src/1stage_deterministic.py'), *sys.argv[1:]]
+    commands = []
+    for seed in seeds:
+        def command(action, dim=1):
+            return base_command + ['--STAGE1_ACTION', action, '--SEED', str(seed),
+                '--DEVICE', args.device, '--CASE_DIR', str(root/f'seed_{seed}'),
+                '--TRAIN_WORKING_DIM', str(dim)]
+        commands.append((seed, 'generate', command('generate')))
+        for dim in range(1, 4):
+            commands.append((seed, f'search_dim{dim}', command('search', dim)))
+        commands.append((seed, 'integrate', command('integrate')))
+        commands.append((seed, 'evaluate', command('evaluate')))
+    for index,(seed,stage,cmd) in enumerate(commands):
+        folder=root/f'seed_{seed}';folder.mkdir(exist_ok=True)
+        log=folder/f'{stage}.log'
+        write_json(status_path,dict(status='running',seed=seed,stage=stage,
+            supervisor_pid=os.getpid(),command=cmd,log=str(log),task_index=index,total_tasks=len(commands),updated_unix=time.time()))
+        print(f'Running seed={seed}, stage={stage}; log={log}',flush=True)
+        process = None
+        def stop(signum, frame):
+            raise StopRequested(signum)
+        signal.signal(signal.SIGTERM,stop)
+        signal.signal(signal.SIGINT,stop)
+        signal.signal(signal.SIGUSR1,stop)
+        try:
+            with log.open('a') as stream:
+                process=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT,env=env)
+                process.wait()
+        except StopRequested as requested:
+            signum=requested.args[0]
+            # Cleanup happens outside the signal handler: subprocess.wait uses
+            # a non-reentrant lock and cannot be nested safely in that handler.
+            for handled in (signal.SIGTERM,signal.SIGINT,signal.SIGUSR1):
+                signal.signal(handled,signal.SIG_IGN)
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            write_json(status_path,dict(status='interrupted',seed=seed,stage=stage,
+                signal=signum,log=str(log),updated_unix=time.time()))
+            raise SystemExit(128+signum)
+        if process.returncode:
+            write_json(status_path,dict(status='failed',seed=seed,stage=stage,
+                returncode=process.returncode,log=str(log),updated_unix=time.time()))
+            raise RuntimeError(f'Failed {stage} seed {seed}: {log}')
+    write_json(status_path,dict(status='complete',seeds=seeds,updated_unix=time.time()))
+    if not args.smoke:
+        summaries=[json.loads((root/f'seed_{seed}'/'evaluation.json').read_text()) for seed in seeds]
+        if args.seed is None:
+            write_json(root/'evaluation_all_seeds.json',summaries)
+    print('All requested seeds completed.',flush=True)
+
+
 
 parser = create_main_parser()
 args = parser.parse_args()
+
+# Optional batch orchestration uses this same entry point and training loops.
+if args.STAGE1_ACTION is not None:
+    if args.params_name != 'perturbed_cascade':
+        parser.error('--STAGE1_ACTION currently supports perturbed_cascade only; existing interactive cases are unchanged.')
+    if args.NOISE_LEVEL != 1.0 or args.STAGE1_THREADS < 1:
+        parser.error('The batch experiment requires NOISE_LEVEL=1.0 and positive STAGE1_THREADS.')
+    if args.DEVICE == 'auto':
+        args.DEVICE = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    if args.DEVICE.startswith('cuda') and not torch.cuda.is_available():
+        raise RuntimeError('CUDA was requested but is unavailable; check the GPU allocation and PyTorch environment.')
+    torch.set_num_threads(args.STAGE1_THREADS)
+    torch.set_num_interop_threads(1)
+    if args.STAGE1_ACTION in ('all', 'generate', 'evaluate', 'self-test'):
+        run_stage1_batch(args)
+        raise SystemExit(0)
+    args.TRAIN_THREE_DIMENSION_INTEGRATED = args.STAGE1_ACTION == 'integrate'
+    if args.STAGE1_SMOKE:
+        args.SIM_TRAJECTORIES = 100
+        args.TRAINING_DETER_SAMPLES = 64
+        args.EXPLORATION_ITERS = 1
+        args.NUM_TREES = 20
+        args.TRAIN_EPOCHS_FIRST = 2
+        args.TRAIN_EPOCHS_SECOND = 5
 
 # Check if CUDA is available and set device accordingly
 if torch.cuda.is_available() and args.DEVICE.startswith('cuda'):
     DEVICE = torch.device(args.DEVICE)
     print(f"Using {args.DEVICE}")
-    base_path = os.path.join(DIR_EXAMPLE,args.Model,'Results','Results1','Results')
 else:
     DEVICE = torch.device('cpu')
     print("CUDA is not available, using CPU instead")
-    base_path = os.path.join(DIR_EXAMPLE,args.Model,'Results')
 
+# Same Results tree as the other regimes. Perturbed cascade adds epsilon/seed.
+case_dir = case_directory(DIR_TRIAD, args.params_name, DEVICE, args.PERTURB_EPSILON, args.SEED)
+if args.CASE_DIR is not None:
+    if args.params_name != 'perturbed_cascade':
+        parser.error('--CASE_DIR currently supports perturbed_cascade only.')
+    case_dir = Path(args.CASE_DIR).expanduser().resolve()
 if args.DATA_SAVE_PATH is None:
-    args.DATA_SAVE_PATH = f'{base_path}/{args.params_name}/noise_{args.NOISE_LEVEL}/simulation_results_noise_{args.NOISE_LEVEL}.npz'
+    args.DATA_SAVE_PATH = os.path.join(case_dir, f'noise_{args.NOISE_LEVEL}', f'simulation_results_noise_{args.NOISE_LEVEL}.npz')
 if args.LOG_SAVE_PATH is None:
-    args.LOG_SAVE_PATH = f'{base_path}/{args.params_name}'
+    args.LOG_SAVE_PATH = str(case_dir)
 if args.FIGURE_SAVE_PATH is None:
-    args.FIGURE_SAVE_PATH = f'{base_path}/{args.params_name}'
+    args.FIGURE_SAVE_PATH = str(case_dir)
 
 # Create necessary directories
 os.makedirs(os.path.dirname(args.DATA_SAVE_PATH), exist_ok=True)
 os.makedirs(args.LOG_SAVE_PATH, exist_ok=True)
 os.makedirs(args.FIGURE_SAVE_PATH, exist_ok=True)
+
+hooks = None
+if args.STAGE1_ACTION in ('search', 'integrate'):
+    from utils.Pool import Candidate
+    hookdir = Path(args.LOG_SAVE_PATH) / (
+        f'dimension_{args.TRAIN_WORKING_DIM}' if args.STAGE1_ACTION == 'search' else 'integrated')
+    hooks = Stage1Runtime(hookdir)
+    (hookdir/'hyperparameters.json').write_text(json.dumps(vars(args), indent=2)+'\n')
+    hooks.status(stage='initializing', seed=args.SEED, dimension=args.TRAIN_WORKING_DIM)
 
 
 
@@ -64,13 +460,17 @@ np.random.seed(SEED)
 random.seed(SEED)
 
 m0, var0 = MC_triad_initial_value()
-params = params_init(args.params_name, sample=args.SIM_TRAJECTORIES)
+params = params_init(args.params_name, sample=args.SIM_TRAJECTORIES,
+                     perturb_epsilon=args.PERTURB_EPSILON)
 data_file = args.DATA_SAVE_PATH
 
 if os.path.exists(data_file):
     print("\n"+"="*60)
     print(f'[INFO] Data has already generated, just using for the first stage training:FEX'.center(60, '='))
     data = np.load(data_file)
+    if args.params_name == 'perturbed_cascade':
+        if 'perturb_epsilon' not in data or float(data['perturb_epsilon']) != args.PERTURB_EPSILON:
+            raise ValueError('Dataset perturbation metadata is missing or differs from PERTURB_EPSILON; use a matching dataset path.')
     dataset_full = data['dataset']  # Full dataset (N, 3, T+1)
     mean_MC = data['mean_MC']
     cov_MC = data['cov_MC']
@@ -98,7 +498,8 @@ else:
     moment3_MC=moment3_MC,
     moment3_MC_norm=moment3_MC_norm,
     Energy_MC=Energy_MC,
-    Energy_dyn=Energy_dyn
+        Energy_dyn=Energy_dyn,
+        perturb_epsilon=params.get('perturb_epsilon', 0.0)
     )
     
 
@@ -129,6 +530,11 @@ print(f'[INFO] Selecting {effective_train_samples} trajectories for training...'
 np.random.seed(SEED)  # Use same seed for reproducibility
 selected_indices = np.random.choice(valid_dataset.shape[0], size=effective_train_samples, replace=False)
 dataset = valid_dataset[selected_indices]
+if hooks is not None:
+    np.save(Path(args.LOG_SAVE_PATH)/'training_indices.npy', selected_indices)
+    remaining = np.setdiff1d(np.arange(len(valid_dataset)), selected_indices)
+    np.save(Path(args.LOG_SAVE_PATH)/'validation_indices.npy', remaining[:len(remaining)//2])
+    np.save(Path(args.LOG_SAVE_PATH)/'test_indices.npy', remaining[len(remaining)//2:])
 print(f'[INFO] Selected dataset shape: {dataset.shape}')
 print(f'[INFO] Right now it is ok for data. We use it for the first stage training: FEX'.center(60,'='))
 
@@ -172,7 +578,8 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
     
     
-    if os.path.exists(model_save_path) and os.path.exists(log_file): #os.path.exists(model_save_path) and 
+    if (os.path.exists(model_save_path) and os.path.exists(log_file)
+            and (hooks is None or (hooks.OUT/'selected_candidate.pt').exists())):
         print(f'[INFO] Model for dimension {args.TRAIN_WORKING_DIM} has already generated, just using for the second stage training:FEX'.center(60, '='))
         print("\n Loading the initial training model and log file")
         print('[INFO] Print the initial training model expression')          
@@ -206,7 +613,8 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
         MAX_BEST_CANDIDATES = 20
 
         # dimension 1 need 10 EXPLORATION_ITERS
-        for explore_idx in range(EXPLORATION_ITERS):
+        first_exploration = hooks.resume_search(pool, best_candidates_pool, controller, controller_optim, FEX, Candidate) if hooks is not None else 0
+        for explore_idx in range(first_exploration, EXPLORATION_ITERS):
             print(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
             logprint(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
                 
@@ -219,6 +627,9 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
             trained_count = 0
                 
             for tree_idx in range(NUM_TREES):
+                if hooks is not None:
+                    hooks.status(stage='search', exploration=explore_idx+1, tree=tree_idx+1,
+                                 total_trees=NUM_TREES, total_explorations=EXPLORATION_ITERS)
                 op_seqs[tree_idx, :] = sampler(pmfs, output=torch.zeros(NUM_NODES, dtype=torch.int, device=DEVICE))
                 print(f"Generated operator sequence {tree_idx}: {op_seqs[tree_idx, :].tolist()}")
                 if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
@@ -378,6 +789,11 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
                 
             # Update best candidates pool
             for candidate_ in pool:
+                # This robustness case must not be restricted to the known quadratic answer.
+                if args.params_name == 'perturbed_cascade':
+                    if np.isfinite(candidate_.error):
+                        best_candidates_pool.append(candidate_)
+                    continue
                 current_loss = candidate_.error
                 current_expr = candidate_.get_expression()  # Use the stored expression
                 current_score = candidate_.score  # assuming .score exists
@@ -430,6 +846,9 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
                 print(f"  {idx + 1}. Loss: {candidate_.error:.6f}, Seq: {candidate_.action}, Expression={candidate_.get_expression()}")
             print("=" * 60)
             
+            if hooks is not None:
+                hooks.save_search(pool, best_candidates_pool, controller, controller_optim, explore_idx+1)
+
         # Select best candidate
         logprint(f"\nBest candidates found: {len(best_candidates_pool)}")
         print(f"\nBest candidates found: {len(best_candidates_pool)}")
@@ -450,6 +869,8 @@ if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
         logprint(f"[INFO] best_candidates_pool_summary saved to {summary_path}")
         # Use best candidate by default (or add user selection if needed)
         best_candidate = min(best_candidates_pool, key=lambda c: c.error)
+        if hooks is not None:
+            hooks.save_selected(best_candidate)
         optimal_idx = best_candidate.action
         # Assert that the best candidate's model op_seq matches its action
         assert (best_candidate.model.op_seq == torch.tensor(best_candidate.action, device=best_candidate.model.op_seq.device)).all(), "Mismatch between best_candidate model and action!"
@@ -483,7 +904,11 @@ else:
     for dim in range(1, dimension+1):
         print(f'\nSelecting for dimension {dim}...')
         file_path = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}", f'best_candidates_pool_summary_{dim}.txt')
-        selected_sequence = select_operator_sequence(file_path, dim)
+        if hooks is not None:
+            selected_path = Path(args.LOG_SAVE_PATH)/f'dimension_{dim}'/'selected_candidate.json'
+            selected_sequence = json.loads(selected_path.read_text())['action']
+        else:
+            selected_sequence = select_operator_sequence(file_path, dim)
         if selected_sequence is None:
             print(f"[ERROR] Failed to get sequence for dimension {dim}")
             sys.exit(1)
@@ -521,7 +946,8 @@ else:
     model_optim = torch.optim.Adam(all_params, lr=FEX_LR)
     
     # # Training loop
-    for train_idx in range(TRAIN_EPOCHS_SECOND):
+    first_epoch = hooks.resume_integrated(models, model_optim, loss_history, coefficents_history) if hooks is not None else 0
+    for train_idx in range(first_epoch, TRAIN_EPOCHS_SECOND):
         adjust_learning_rate(model_optim, train_idx, FEX_LR, TRAIN_EPOCHS_SECOND)
         model_optim.zero_grad()
         total_pred_loss = 0
@@ -564,6 +990,9 @@ else:
                 print(f"Expression: {expressions}")
                 print("="*60)
 
+        if hooks is not None and ((train_idx+1) % 100 == 0 or train_idx == TRAIN_EPOCHS_SECOND-1):
+            hooks.save_integrated(models, model_optim, train_idx+1, loss_history, coefficents_history, total_pred_loss.detach())
+
         if train_idx == TRAIN_EPOCHS_SECOND-1:
             final_expressions = {}
             for dim in range(1, dimension+1):
@@ -571,18 +1000,35 @@ else:
                 final_expressions[f'dimension_{dim}'] = final_expr
             loss_history_dict = {1: loss_history, 2: loss_history, 3: loss_history}
             save_dir = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}")
-            plot_training_progress_grid(loss_history_dict, coefficents_history, final_expr, args.NOISE_LEVEL,save_dir=save_dir)
+            if args.params_name == 'perturbed_cascade':
+                # The legacy coefficient plot assumes known quadratic terms.
+                import matplotlib.pyplot as plt
+                fig, ax = plt.subplots(figsize=(7, 4))
+                ax.semilogy(np.arange(len(loss_history))*50, loss_history)
+                ax.set(xlabel='Integrated fitting epoch', ylabel='Training increment MSE',
+                       title='Perturbed cascade: FEX training')
+                ax.grid(alpha=0.3)
+                fig.tight_layout()
+                fig.savefig(os.path.join(save_dir, 'training_loss.png'), dpi=160)
+                plt.close(fig)
+            else:
+                plot_training_progress_grid(loss_history_dict, coefficents_history, final_expr, args.NOISE_LEVEL,save_dir=save_dir)
             
-            # Save final expressions to text file
-            final_expr_save_path = os.path.join(save_dir, "final_expressions.txt")
-            os.makedirs(os.path.dirname(final_expr_save_path), exist_ok=True)
-            with open(final_expr_save_path, "w") as f:
-                f.write("Final Expressions After Training:\n")
-                f.write("=" * 50 + "\n")
-                for dim, expr in final_expressions.items():
-                    f.write(f"{dim}: {expr}\n")
-                f.write("\nTraining completed successfully!\n")
-            print(f"[INFO] Final expressions saved to: {final_expr_save_path}")
+            # Save final expressions to text file.
+            # Time-independent Stage II reads noise_*/deter1000/final_expressions.txt
+            # for every regime, including perturbed_cascade.
+            expression_text = "Final Expressions After Training:\n" + ("=" * 50) + "\n"
+            for dim, expr in final_expressions.items():
+                expression_text += f"{dim}: {expr}\n"
+            expression_text += "\nTraining completed successfully!\n"
+            expression_paths = [os.path.join(save_dir, "final_expressions.txt")]
+            if args.params_name == 'perturbed_cascade':
+                expression_paths.append(os.path.join(save_dir, "deter1000", "final_expressions.txt"))
+            for final_expr_save_path in expression_paths:
+                os.makedirs(os.path.dirname(final_expr_save_path), exist_ok=True)
+                with open(final_expr_save_path, "w") as f:
+                    f.write(expression_text)
+                print(f"[INFO] Final expressions saved to: {final_expr_save_path}")
             print("[SUCCESS] First stage training completed successfully! you may need to do the second stage training")
             
 
@@ -631,5 +1077,9 @@ else:
 # # # plot_third_order_moments(np.arange(params['Nt']+1), moment3_MC_all,save_path)
 # # # plot_deviation_subplots(np.arange(params['Nt']+1), cov_MC_all, moment3_MC_norm_all,save_path)
 
-
-
+if hooks is not None:
+    if args.STAGE1_ACTION == 'search':
+        selected = json.loads((hooks.OUT/'selected_candidate.json').read_text())
+        hooks.status(stage='search_complete', best_training_loss=selected['loss'])
+    else:
+        hooks.status(stage='integrated_complete', completed_epochs=TRAIN_EPOCHS_SECOND)

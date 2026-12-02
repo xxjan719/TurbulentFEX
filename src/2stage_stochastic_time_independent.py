@@ -2,6 +2,7 @@ import numpy as np
 import os
 import sys
 from pathlib import Path
+from functools import partial
 # Add the src directory to the path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
@@ -28,7 +29,8 @@ from utils.plot import (
     plot_probability_distributions_tfdm_vae_nn,
 )
 
-from Example.MC_triad.MC_triad import params_init, MC_triad_initial_value
+from Example.MC_triad.MC_triad import params_init, MC_triad_initial_value, nonlinear_triad_drift
+from config import resolve_perturbed_stage2, check_stage2_inputs
 import config
 
 # Import specific functions from ODE Parser
@@ -47,16 +49,36 @@ if torch.cuda.is_available() and args.DEVICE.startswith('cuda'):
     model_PATH = Path(os.path.join(config.DIR_TRIAD, 'Results', 'Results1', 'Results', args.params_name))
     save_dir = os.path.join(config.DIR_TRIAD,'Results', 'Results1', 'Results',args.params_name,f'noise_{args.NOISE_LEVEL}',f'second_stage_{args.RESIDUAL_SAMPLES}_constant')
     print('[INFO] Right now we use hipergator workspace path.')
-    os.makedirs(save_dir,exist_ok=True)
-    print(f'[INFO] The save directory is set up successfully')
 else:
     device = torch.device('cpu')
     print("CUDA is not available, using CPU instead")
     model_PATH =Path(os.path.join(config.DIR_TRIAD, 'Results', args.params_name))
     # Default save directory (will be updated based on method choice)
     save_dir = os.path.join( model_PATH, f'noise_{args.NOISE_LEVEL}',f'second_stage_{args.RESIDUAL_SAMPLES}_constant')
-    os.makedirs(save_dir,exist_ok=True)
     print('[INFO] Right now we use our own workspace path.') 
+dataset_path = model_PATH / f'noise_{args.NOISE_LEVEL}' / f'simulation_results_noise_{args.NOISE_LEVEL}.npz'
+if args.params_name == 'perturbed_cascade':
+    stage2_paths = resolve_perturbed_stage2(
+        config.DIR_TRIAD, args.PERTURB_EPSILON, args.SEED,
+        args.NOISE_LEVEL, args.CASE_DIR, device,
+    )
+    check_stage2_inputs(stage2_paths, args.PERTURB_EPSILON, args.SEED, args.NOISE_LEVEL)
+    model_PATH = stage2_paths.case_dir
+    dataset_path = stage2_paths.dataset
+    save_dir = str(stage2_paths.noise_dir / f'second_stage_{args.RESIDUAL_SAMPLES}_constant')
+    # Same relative expression file as equipart/cascade: noise_*/deter1000/final_expressions.txt
+    FEX_model_learned = partial(
+        FEX_model_learned,
+        expression_file=stage2_paths.expressions,
+        perturb_epsilon=args.PERTURB_EPSILON,
+        seed=args.SEED,
+    )
+    print(f'[INFO] Perturbed cascade: epsilon={args.PERTURB_EPSILON}, seed={args.SEED}')
+    print(f'[INFO] Stage-I expressions: {stage2_paths.expressions}')
+    print(f'[INFO] Stage-I data: {dataset_path}')
+elif args.CASE_DIR is not None:
+    raise ValueError('--CASE_DIR is currently supported only for perturbed_cascade.')
+os.makedirs(save_dir, exist_ok=True)
 print("="*60)
 
 
@@ -73,7 +95,7 @@ print("="*60)
 
 while True:
 # choice = '1' #
-    choice = input("\nChoose option (1, 2, 3, or 4 ):").strip()
+    choice = args.STAGE2_CHOICE or input("\nChoose option (1, 2, 3, or 4 ):").strip()
     if choice in ['1', '2', '3', '4']:
         break
     else:
@@ -91,12 +113,12 @@ if choice == '1':
     os.makedirs(independent_save_dir, exist_ok=True)
     print(f'[INFO] Using independent save directory for independent files: {independent_save_dir}')
    
-    if not os.path.exists(os.path.join(independent_save_dir,'..',f'simulation_results_noise_{args.NOISE_LEVEL}.npz')):
+    if not os.path.exists(dataset_path):
         raise RuntimeError('[ERROR] data has not been generated, you should run the first_stage_deterministic.py first')
     else:
         print('[SUCCESS] data has already been generated in this folder. Now you can train the following.')
         pass
-    data = np.load(os.path.join(independent_save_dir,'..',f'simulation_results_noise_{args.NOISE_LEVEL}.npz'))
+    data = np.load(dataset_path)
     dt = 0.01
 
     # If a full independent-stage cache exists, skip residue / FAISS / neighbor gather / ODE_solver_chunk.
@@ -139,7 +161,7 @@ if choice == '1':
                 device=device,
             )
 
-        if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade']:
+        if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade', 'perturbed_cascade']:
             residuals, u_current, residual_cov_truth = generate_euler_residue(learned_model_wrapper, data, dt)
         elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
             residuals, u_current, residual_cov_truth = generate_euler_residue(learned_model_with_force_wrapper, data, dt)
@@ -338,7 +360,7 @@ elif choice == '2':
     os.makedirs(independent_save_dir, exist_ok=True)
     print(f'[INFO] Using independent save directory for VAE: {independent_save_dir}')
 
-    data_path = os.path.join(independent_save_dir, '..', f'simulation_results_noise_{args.NOISE_LEVEL}.npz')
+    data_path = dataset_path
     if not os.path.exists(data_path):
         raise RuntimeError('[ERROR] data has not been generated, you should run the first_stage_deterministic.py first')
     data = np.load(data_path)
@@ -362,7 +384,7 @@ elif choice == '2':
             device=device,
         )
 
-    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade']:
+    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade', 'perturbed_cascade']:
         residuals, u_current, residual_cov_truth = generate_euler_residue(learned_model_wrapper, data, dt)
     elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
         residuals, u_current, residual_cov_truth = generate_euler_residue(learned_model_with_force_wrapper, data, dt)
@@ -473,7 +495,7 @@ elif choice == '3':
     os.makedirs(independent_save_dir, exist_ok=True)
     print(f'[INFO] Using independent save directory: {independent_save_dir}')
 
-    data_path = os.path.join(independent_save_dir, '..', f'simulation_results_noise_{args.NOISE_LEVEL}.npz')
+    data_path = dataset_path
     if not os.path.exists(data_path):
         raise RuntimeError('[ERROR] data has not been generated, you should run the first_stage_deterministic.py first')
     data = np.load(data_path)
@@ -497,7 +519,7 @@ elif choice == '3':
             device=device,
         )
 
-    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade']:
+    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade', 'perturbed_cascade']:
         residuals, _, _ = generate_euler_residue(learned_model_wrapper, data, dt)
     elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
         residuals, _, _ = generate_euler_residue(learned_model_with_force_wrapper, data, dt)
@@ -625,7 +647,7 @@ elif choice == '4':
     
     print("\n[INFO] Running comprehensive trajectory testing...")
     m0,var0 = MC_triad_initial_value()
-    params = params_init(args.params_name)
+    params = params_init(args.params_name, perturb_epsilon=args.PERTURB_EPSILON)
     if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
         FEX_model_check = FEX_with_force_model_learned
     else:
@@ -940,9 +962,9 @@ elif choice == '4':
         # Euler–Maruyama; RK2 shifts statistics slightly on [0, T_data].
         tm_row = np.asarray(tmM[idx - 1, :], dtype=np.float64)
         cs = np.asarray(current_state, dtype=np.float64)
-        k1 = (L64 @ cs.T).T - cs @ G64 + Buu(B64, cs, cs) + ones_mc * tm_row
+        k1 = (L64 @ cs.T).T - cs @ G64 + nonlinear_triad_drift(params, cs) + ones_mc * tm_row
         u1 = cs + dt64 * k1
-        k2 = (L64 @ u1.T).T - u1 @ G64 + Buu(B64, u1, u1) + ones_mc * tm_row
+        k2 = (L64 @ u1.T).T - u1 @ G64 + nonlinear_triad_drift(params, u1) + ones_mc * tm_row
         next_det = cs + dt64 * (k1 + k2) / 2.0
         SS = np.asarray(
             params['SS'] + tmS[idx - 1] ** 2 * (params['SSt'] - params['SS']),
@@ -1374,5 +1396,3 @@ elif choice == '4':
         Time_record,
         save_path=save_dir,
     )
-    
-    
