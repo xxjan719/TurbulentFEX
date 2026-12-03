@@ -65,7 +65,7 @@ python src/2stage_stochastic_time_independent.py --params_name perturbed_cascade
     --PERTURB_EPSILON 0.2 --SEED 1234 --DEVICE cuda:0
 ```
 
-Stage II retains choices 1 (SRAN), 2 (VAE), 3 (TFDM), and 4 (evaluation).
+Stage II retains choices 1 (TFDM: ODE targets), 2 (VAE), 3 (SRAN: direct residual), and 4 (evaluation).
 Add `--STAGE2_CHOICE 1`, `2`, `3`, or `4` for noninteractive execution.
 The Slurm array indexes **dimensions 1, 2, and 3**, all with **seed 1234**.
 Prepare the shared dataset once, run the three searches, then fit the three
@@ -225,3 +225,176 @@ If you have questions, please email:
 ## License
 
 MIT — see [LICENSE](LICENSE).
+# Discussion 4: method-specific feedback and Stage-II reruns
+
+Menu choice 3 retains the original baseline figure by default. To perform one
+feedback correction separately with TFDM, VAE, and SRAN for all five regimes,
+retrain each corresponding stochastic model, and plot the corrected 5×8 grid:
+
+```bash
+python -u src/discussion_test.py --DEVICE cpu --NOISE_LEVEL 1.0 \
+  --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 --DISCUSSION_FEEDBACK run
+```
+
+This keeps the existing training algorithms and settings (including 2,000 neural
+network epochs) and loads baseline `second_stage_10000_constant` checkpoints.
+With `--RESIDUAL_SAMPLES 10000`, the existing Discussion 4 convention runs
+500,000 Monte Carlo paths per regime over t=0–20, dt=0.01. An explicit
+`--DISCUSSION_TRAJECTORIES N` changes only the evaluation path count.
+
+Each method is saved in that case at `noise_<level>/feedback/<TFDM|VAE|SRAN>/`.
+The folder contains before/after expressions, a readable feedback report, text
+training logs, and its own `noise_1.0/second_stage_10000_*` assets. The baseline
+Stage-II dataset is reused, with residuals recomputed using that method's corrected drift.
+Periodic cascade uses its current saved final expression by default.
+`--DISCUSSION_PERIODIC_EXPRESSION /path/to/selected_pool_expressions.txt` selects
+an explicit alternative without changing the baseline file.
+
+Use `--DISCUSSION_FEEDBACK prepare`, `train`, or `plot` for separate phases.
+`train` also performs or verifies feedback preparation. Completed training and
+per-regime rollouts are reused only when recorded inputs and outputs match.
+Discussion 4 writes each method under `<case>/noise_<level>/feedback/<method>/`.
+`--DISCUSSION_FEEDBACK_ROOT` is only an optional override of that location.
+`--DISCUSSION_RESULTS_ROOT /path/to/Results` overrides baseline lookup.
+These paths work with either CPU or CUDA. No Stage-I search is rerun.
+
+Each case first gets `noise_<level>/one_row_feed_step_comparison.pdf`
+(feedback FEX-TFDM, FEX-SRAN, FEX-VAE, and OLS + Gaussian) and
+`noise_<level>/origin_feedback_comparison.pdf` (previous Stage-II FEX original,
+FEX feedback, and both Gaussian controls). The combined
+`Results/discussion_choice4_cov_moments_grid.pdf` then stacks every case.
+The per-case figures use the existing mean/std-matched
+evaluation unless `--DISCUSSION_NOISE_MODE raw` is set.
+
+Corrected training computes all 100,000 TFDM ODE rows inside the case feedback
+folder. CPU feedback reruns use
+disk-backed neighbor arrays and smaller ODE working batches to limit memory;
+training sample counts, 2,048 neighbors and 2,000 solver steps remain unchanged.
+
+To preview only completed equipartition SRAN/VAE runs without waiting for TFDM:
+
+```bash
+python -u src/discussion_test.py --DEVICE cpu --NOISE_LEVEL 1.0 \
+  --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 --DISCUSSION_FEEDBACK plot \
+  --DISCUSSION_REGIMES equipart --DISCUSSION_FEEDBACK_METHODS SRAN VAE \
+  --DISCUSSION_TRAJECTORIES 10000
+```
+
+This produces a separate 1×8 preview and omits the unfinished method. The full
+five-regime run and its 500,000-path evaluation budget are unchanged.
+
+### Equipartition reviewer baseline
+
+```bash
+python -u src/discussion_test.py --DEVICE cpu --params_name equipart \
+  --NOISE_LEVEL 1.0 --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 \
+  --DISCUSSION_FEEDBACK plot --DISCUSSION_REGIMES equipart \
+  --DISCUSSION_FEEDBACK_METHODS SRAN VAE --DISCUSSION_TRAJECTORIES 50000 \
+  --DISCUSSION_END_TIME 10 --DISCUSSION_REGRESSION_BASELINE
+```
+
+This uses the full degree-two dictionary
+`[1,u1,u2,u3,u1²,u1u2,u1u3,u2²,u2u3,u3²]` in each equation (30 free
+coefficients). Ordinary least squares fits `(u[n+1]-u[n])/dt` from the same
+saved training dataset used for feedback. No true coefficients enter the fit.
+At each training timestamp, residual **increments** receive a Gaussian MLE
+with a three-component mean and full 3×3 covariance. All finite training
+trajectories are used; newly simulated evaluation paths are independent.
+The ordinary fit imposes no energy/skew/damping constraints. For reporting,
+`A=L-D`, `L=(A-A.T)/2`, and `D=-(A+A.T)/2`; D is therefore symmetric and may
+have off-diagonal entries. The quadratic tensor is symmetric in its last two
+indices. Full L, D, B, f values are exported as text.
+
+A separate OLS + Gaussian + feedback variant performs one existing
+covariance-weighted, energy/skew-constrained coefficient refit with pruning
+(alpha=0.01), then refits each timestamp Gaussian. Its feedback covariance is
+the analytic covariance of the fitted Gaussian mixture over training times.
+The plain OLS baseline remains separately available.
+
+Two figures compare original FEX, feedback FEX, OLS + Gaussian, and
+OLS + Gaussian + feedback against paired GT: **raw** fitted/generated
+increments, and the existing **calibrated** evaluation that matches each
+model's increments to truth mean/std. Calibration applies to the Gaussian
+controls too. Both use the existing Heun drift rollout and dt=0.01. The
+Gaussian fit is not extrapolated beyond its 0–10 training interval.
+
+Case figures and rollout caches stay in `equipart/noise_<level>/`. Completed
+fits and rollouts can be resumed with matching recorded inputs.
+Add TFDM to `--DISCUSSION_FEEDBACK_METHODS` once its ODE-target training is complete.
+For other Discussion 4 plots, `--DISCUSSION_NOISE_MODE raw` disables the
+legacy calibration; the default remains `calibrated`.
+
+To show FEX through t=20 while the timestamp-fitted Gaussian curves stop at
+their training support (t=10), preserving the original mean/std-matched
+evaluation:
+
+```bash
+python -u src/discussion_test.py --DEVICE cpu --params_name equipart \
+  --NOISE_LEVEL 1.0 --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 \
+  --DISCUSSION_FEEDBACK plot --DISCUSSION_REGIMES equipart \
+  --DISCUSSION_FEEDBACK_METHODS SRAN VAE --DISCUSSION_TRAJECTORIES 50000 \
+  --DISCUSSION_END_TIME 20 --DISCUSSION_REGRESSION_BASELINE \
+  --DISCUSSION_REVIEWER_NOISE_MODES calibrated
+```
+
+A vertical line marks the end of Gaussian support. No Gaussian parameters
+are repeated, frozen, or extrapolated after t=10. Error records separate the
+shared 0–10 interval from FEX-only predictions over 10–20. This is a limit of
+the timestamp-fitted baseline as specified; a stationary Gaussian baseline
+could be extended under an additional stationarity assumption.
+
+The raw diagnostic disables a matching step in the original evaluation and
+must not be described as a reproduction of the full original plotting
+pipeline. Saved normalization, denormalization, and diff_scale are applied
+in both modes.
+
+Method naming correction (2026-12-02): TFDM uses `Neural_Network.pth` with
+`data_inference.pt` (ODE targets); SRAN uses `Residual_Network.pth` with
+`data_inference_residual.pt` (direct residual fitting). Earlier feedback outputs
+and figures reversed these names. Use the corrected outputs and migration record;
+legacy figures must not be interpreted with their old method labels.
+
+For CPU feedback cases, TFDM now saves `ODE_partial.npy`, `ode_progress.pt`,
+and a readable `ode_progress.txt` after each ODE batch. An interrupted run
+rebuilds neighbor inputs, checks the seed/data/expression/solver signature,
+and resumes only unfinished ODE batches; training settings are unchanged.
+
+
+### Corrected raw feedback training (2026-12-02)
+
+Fresh training fixes component/time flattening for TFDM and VAE, computes all
+100,000 TFDM ODE targets, and keeps the last partial working batch. SRAN pairs
+Gaussian inputs with residual vectors using recursive coordinate ranks instead
+of independent norm sorting. It preserves every empirical residual vector.
+SRAN regularization matches the observed residual second moment. VAE moment
+regularization now uses prior-generated samples in physical increment units,
+matching empirical residual means and second moments. These are training-method
+corrections, not just a plotting change; old checkpoints remain archived.
+No ground-truth noise statistics enter these training corrections.
+
+Architectures, 100,000 selected samples, 2,000 training epochs, Adam learning
+rate 0.01 and weight decay 1e-6 remain unchanged. TFDM also retains 2,048
+neighbors and 2,000 ODE solver steps. CPU ODE batches checkpoint progress.
+
+Run from the repository root. Outputs go into each case's `noise_1.0` folder:
+
+```bash
+python -u src/discussion_test.py --DEVICE cpu --params_name equipart \
+  --NOISE_LEVEL 1.0 --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 \
+  --DISCUSSION_REGIMES equipart --DISCUSSION_FEEDBACK train \
+  --DISCUSSION_FEEDBACK_METHODS TFDM SRAN VAE
+python -u src/discussion_test.py --DEVICE cpu --params_name equipart \
+  --NOISE_LEVEL 1.0 --RESIDUAL_SAMPLES 10000 --DISCUSSION_CHOICE 3 \
+  --DISCUSSION_REGIMES equipart --DISCUSSION_FEEDBACK plot \
+  --DISCUSSION_FEEDBACK_METHODS TFDM SRAN VAE \
+  --DISCUSSION_TRAJECTORIES 50000 --DISCUSSION_END_TIME 20 \
+  --DISCUSSION_NOISE_MODE calibrated
+```
+
+`one_row_feed_step_comparison.pdf` is the 1×8 feedback-step figure:
+feedback-FEX-TFDM, feedback-FEX-SRAN, feedback-FEX-VAE, and OLS + Gaussian.
+`origin_feedback_comparison.pdf` adds the previous Stage-II FEX original and
+FEX feedback curves, with both Gaussian controls. Neural predictions extend to
+t=20; timestamp Gaussian predictions stop at t=10. The default figure matches
+increments to the truth mean and standard deviation. A version/source guard
+rejects stale training caches in the selected case folder.

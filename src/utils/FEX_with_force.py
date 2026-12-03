@@ -243,12 +243,13 @@ def FEX_with_force_ground_truth_periodic_cascade(x):
 
 # Global cache for expressions to avoid reading file multiple times
 _expression_cache = {}
+ANNOUNCE_EXPRESSIONS = True
 
 def FEX_with_force_model_learned(x, 
              model_name =  'MC_triad',
              params_name = 'equipart',
              noise_level = 1.0,
-             device = 'CPU'):
+             device = 'CPU', expression_file=None):
     """
     Create learned FEX_with_force model by reading final expressions from file.
     
@@ -270,7 +271,9 @@ def FEX_with_force_model_learned(x,
     
     # Construct path to final_expressions.txt
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if str(device) == 'cuda:0':
+    if expression_file is not None:
+        expr_file = os.fspath(expression_file)
+    elif str(device) == 'cuda:0':
         expr_file = os.path.join(base_dir, "Example", model_name, "Results", "Results1", "Results", params_name, f"noise_{noise_level}", "deter1000","final_expressions.txt")
     else:
         expr_file = os.path.join(base_dir, "Example", model_name, "Results", params_name, f"noise_{noise_level}", "deter1000","final_expressions.txt")
@@ -281,17 +284,19 @@ def FEX_with_force_model_learned(x,
         raise FileNotFoundError(f"Final expressions file not found: {expr_file}")
     
     # Check if expressions are already cached for this configuration
-    cache_key = f"{model_name}_{params_name}_noise_{noise_level}"
+    stat = os.stat(expr_file)
+    cache_key = (os.path.realpath(expr_file), stat.st_mtime_ns, stat.st_size)
     if cache_key not in _expression_cache:
         # Read the expressions from file
         expressions = {}
         with open(expr_file, 'r') as f:
             lines = f.readlines()
         
-        print(f"\n[INFO] Reading learned expressions from: {expr_file}")
-        print("="*60)
-        print("LEARNED FEX EXPRESSIONS:")
-        print("="*60)
+        if ANNOUNCE_EXPRESSIONS:
+            print(f"\n[INFO] Reading learned expressions from: {expr_file}")
+            print("="*60)
+            print("LEARNED FEX EXPRESSIONS:")
+            print("="*60)
             
         for line in lines:
             if line.startswith('dimension_'):
@@ -301,9 +306,10 @@ def FEX_with_force_model_learned(x,
                     dim_name = parts[0]
                     expr_str = parts[1]
                     expressions[dim_name] = expr_str
-                    print(f"{dim_name}: {expr_str}")
-        
-        print("="*60)
+                    if ANNOUNCE_EXPRESSIONS:
+                        print(f"{dim_name}: {expr_str}")
+        if ANNOUNCE_EXPRESSIONS:
+            print("="*60)
         
         if not expressions:
             raise ValueError(f"No expressions found in {expr_file}")
@@ -371,6 +377,7 @@ def FEX_with_force_model_learned(x,
             
             # Evaluate the expression with safe context
             result = eval(expr_np, {"__builtins__": {}}, safe_dict)
+            result = np.broadcast_to(np.asarray(result), np.shape(x1_np))
             
             # Convert back to tensor if needed
             if hasattr(x1, 'detach'):

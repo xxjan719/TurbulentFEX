@@ -317,7 +317,8 @@ def generate_euler_residue(func, data, dt):
 
 
 
-def process_chunk_faiss_cpu(it_n_index, it_size_x0train, short_size, x_sample, x0_train, train_size, x_dim, batch_size=20, sample_batch_size=20):
+def process_chunk_faiss_cpu(it_n_index, it_size_x0train, short_size, x_sample, x0_train, train_size, x_dim, batch_size=20, sample_batch_size=20,
+                            compute_mode='use_mm_for_euclid_dist_if_necessary'):
     """
     A function to perform vector similarity search with large `x_sample` processed in batches.
 
@@ -368,7 +369,7 @@ def process_chunk_faiss_cpu(it_n_index, it_size_x0train, short_size, x_sample, x
                 sample_batch = x_sample[sample_start:sample_end]
 
                 # Compute pairwise distances between the query batch and `x_sample` batch
-                distances = torch.cdist(batch, sample_batch, p=2)
+                distances = torch.cdist(batch, sample_batch, p=2, compute_mode=compute_mode)
 
                 # Track distances and adjust indices for the chunk
                 batch_distances.append(distances)

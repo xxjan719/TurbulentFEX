@@ -245,9 +245,34 @@ class Config:
         parser.add_argument('--PERTURB_EPSILON', type=float, default=0.2,
                             help='Rational coupling perturbation for perturbed_cascade (default: 0.2).')
         parser.add_argument('--CASE_DIR', type=str, default=None,
-                            help='Perturbed-cascade seed directory when it is not the standard Results tree (optional).')
+                            help='Explicit case directory for isolated Stage-II training/evaluation (optional).')
+        parser.add_argument('--DISCUSSION_CHOICE', choices=[str(i) for i in range(1, 11)], default=None)
+        parser.add_argument('--DISCUSSION_FEEDBACK', choices=['prepare', 'train', 'plot', 'run'], default=None,
+                            help='Discussion 4 feedback phase. Default run writes into each case noise folder.')
+        parser.add_argument('--DISCUSSION_FEEDBACK_ROOT', type=str, default=None,
+                            help='Optional override. Default saves under <case>/noise_<level>/feedback/<method>.')
+        parser.add_argument('--DISCUSSION_END_TIME', type=float, default=20.0,
+                            help='Discussion rollout end time, a positive multiple of dt=0.01.')
+        parser.add_argument('--DISCUSSION_NOISE_MODE', choices=['raw', 'calibrated'], default='calibrated',
+                            help='raw uses learned increments directly; calibrated retains legacy truth mean/std matching.')
+        parser.add_argument('--DISCUSSION_REGRESSION_BASELINE', action='store_true',
+                            help='Equipartition reviewer comparison: full quadratic OLS + timestamp Gaussian, with/without feedback, raw and calibrated.')
+        parser.add_argument('--DISCUSSION_FEEDBACK_ONLY', action='store_true',
+                            help='With the reviewer baseline, plot only feedback neural models and feedback Gaussian, plus ground truth.')
+        parser.add_argument('--DISCUSSION_REVIEWER_NOISE_MODES', nargs='+', choices=['raw', 'calibrated'],
+                            default=['raw', 'calibrated'], help='Reviewer comparisons to render; calibrated reproduces the original mean/std-matched evaluation.')
+        parser.add_argument('--DISCUSSION_REGIMES', nargs='+', default=None,
+                            choices=['equipart', 'cascade', 'dual_cascade', 'periodic_cascade', 'random_cascade_deterministic'])
+        parser.add_argument('--DISCUSSION_FEEDBACK_METHODS', nargs='+', default=['TFDM', 'SRAN', 'VAE'],
+                            choices=['TFDM', 'SRAN', 'VAE'], help='Completed feedback methods to include in a partial preview.')
+        parser.add_argument('--DISCUSSION_RESULTS_ROOT', type=str, default=None,
+                            help='Baseline Results directory, independent of CPU/GPU selection.')
+        parser.add_argument('--DISCUSSION_TRAJECTORIES', type=int, default=None,
+                            help='Monte Carlo paths per regime; default retains RESIDUAL_SAMPLES * 50 for Discussion 4.')
+        parser.add_argument('--DISCUSSION_PERIODIC_EXPRESSION', type=str, default=None,
+                            help='Optional saved periodic pool expressions to refit instead of the baseline final expression.')
         parser.add_argument('--STAGE2_CHOICE', choices=['1', '2', '3', '4'], default=None,
-                            help='Time-independent Stage II: 1=SRAN, 2=VAE, 3=TFDM, 4=evaluation; omit for menu.')
+                            help='Time-independent Stage II: 1=TFDM (ODE targets), 2=VAE, 3=SRAN (direct residual), 4=evaluation; omit for menu.')
         parser.add_argument('--STAGE1_ACTION', choices=['all', 'generate', 'search', 'integrate', 'evaluate', 'self-test'], default=None,
                             help='Optional noninteractive perturbed-cascade workflow in the original Stage-I entry point.')
         parser.add_argument('--STAGE1_SMOKE', action='store_true',
@@ -346,6 +371,8 @@ class Config:
         parser.add_argument('--TRAIN_WORKING_DIM',type=int,
                             default = 1,
                             help='Working dimension for DM training.')
+        parser.add_argument('--TRAIN_DIMS', type=str, default=None,
+                            help='Comma-separated Stage-I dimensions for a local perturbed-cascade search, e.g. 2,3. Integrated fitting stays off until requested.')
 
         parser.add_argument('--NOISE_LEVEL',type=float,
                             default =1.0,
@@ -651,11 +678,11 @@ def check_perturbed_dataset(path, epsilon):
             raise ValueError(f'Dataset perturbation does not match epsilon={epsilon}: {path}')
 
 
-def check_stage2_inputs(paths, epsilon, seed, noise_level):
+def check_stage2_inputs(paths, epsilon, seed, noise_level, case='perturbed_cascade'):
     """Prevent reusing stochastic models/caches after changing the FEX expression."""
-    if paths.dataset.is_file():
+    if case == 'perturbed_cascade' and paths.dataset.is_file():
         check_perturbed_dataset(paths.dataset, epsilon)
-    provenance = dict(case='perturbed_cascade', epsilon=epsilon, seed=seed,
+    provenance = dict(case=case, epsilon=epsilon, seed=seed,
         noise_level=noise_level, expressions=str(paths.expressions),
         expression_sha256=hashlib.sha256(paths.expressions.read_bytes()).hexdigest(),
         dataset=str(paths.dataset))

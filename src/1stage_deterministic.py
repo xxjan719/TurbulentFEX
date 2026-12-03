@@ -400,8 +400,10 @@ if args.params_name == 'perturbed_cascade':
                 if args.LOG_SAVE_PATH or args.CASE_DIR else
                 case_directory(DIR_TRIAD, args.params_name, log_device, args.PERTURB_EPSILON, args.SEED))
     log_action = args.STAGE1_ACTION or ('integrate' if args.TRAIN_THREE_DIMENSION_INTEGRATED else 'search')
-    log_label = (f'dimension_{args.TRAIN_WORKING_DIM}' if log_action == 'search' else
-                 {'generate': 'prepare', 'integrate': 'integrated', 'all': 'pipeline'}.get(log_action, log_action))
+    if log_action == 'search':
+        log_label = 'dimension_' + (args.TRAIN_DIMS.replace(',', '_') if args.TRAIN_DIMS else str(args.TRAIN_WORKING_DIM))
+    else:
+        log_label = {'generate': 'prepare', 'integrate': 'integrated', 'all': 'pipeline'}.get(log_action, log_action)
     transcript_path = record_console(log_case/f'noise_{args.NOISE_LEVEL}'/f'log_{log_label}_{args.NOISE_LEVEL}.txt')
 
 # Optional batch orchestration uses this same entry point and training loops.
@@ -597,323 +599,378 @@ print(f'the PMF_SIZES is {PMF_SIZES}')
 print(f'the NUM_NODES is {NUM_NODES}')
 print("="*60)
 
-if args.TRAIN_THREE_DIMENSION_INTEGRATED == False:
-    print("\n"+"="*60)
-    print('[INFO] Start to train the FEX')
-    print("[INFO] The idea is first train the FEX for each dimension, and then train the integrated FEX model")
-    print("And in this example, we always can get  ground truth operator sequence for each dimension")
-    #for dim in range(1, dimension+1):
-    print("\n"+"="*60)
-    print(f"The dimension is {args.TRAIN_WORKING_DIM}")
-    model_save_path = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}",f"best_candidates_pool_summary_{args.TRAIN_WORKING_DIM}.txt")
-    log_file = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}",f'log_dimension_{args.TRAIN_WORKING_DIM}_{args.NOISE_LEVEL}.txt')
-    # Always create the log file directory
-    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+local_perturbed = args.params_name == 'perturbed_cascade' and args.STAGE1_ACTION is None
+run_search = not args.TRAIN_THREE_DIMENSION_INTEGRATED
+if local_perturbed and run_search:
+    # One dimension per process, matching the HPCC array. --TRAIN_DIMS can list several.
+    dim_spec = args.TRAIN_DIMS or str(args.TRAIN_WORKING_DIM)
+    search_dimensions = [int(piece.strip()) for piece in dim_spec.split(',') if piece.strip()]
+    if any(dim not in (1, 2, 3) for dim in search_dimensions):
+        raise ValueError(f'TRAIN_DIMS must be a subset of 1,2,3: {dim_spec}')
+    run_integrated = False
+    print(f'[INFO] Perturbed cascade search for dimensions {search_dimensions}. Integrated fitting is a separate run.')
+else:
+    search_dimensions = [args.TRAIN_WORKING_DIM]
+    run_integrated = bool(args.TRAIN_THREE_DIMENSION_INTEGRATED) or local_perturbed
+
+if run_search:
+    for search_dim in search_dimensions:
+        args.TRAIN_WORKING_DIM = search_dim
+        controller = Controller(pmf_sizes=PMF_SIZES).to(DEVICE)
+        controller_optim = torch.optim.Adam(controller.parameters(), CONTROLLER_LR)
+        pool = Pool()
+        print("\n"+"="*60)
+        print('[INFO] Start to train the FEX')
+        print("[INFO] The idea is first train the FEX for each dimension, and then train the integrated FEX model")
+        print("And in this example, we always can get  ground truth operator sequence for each dimension")
+        #for dim in range(1, dimension+1):
+        print("\n"+"="*60)
+        print(f"The dimension is {args.TRAIN_WORKING_DIM}")
+        model_save_path = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}",f"best_candidates_pool_summary_{args.TRAIN_WORKING_DIM}.txt")
+        log_file = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}",f'log_dimension_{args.TRAIN_WORKING_DIM}_{args.NOISE_LEVEL}.txt')
+        # Always create the log file directory
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
     
     
-    if (os.path.exists(model_save_path) and os.path.exists(log_file)
-            and (hooks is None or (hooks.OUT/'selected_candidate.pt').exists())):
-        print(f'[INFO] Model for dimension {args.TRAIN_WORKING_DIM} has already generated, just using for the second stage training:FEX'.center(60, '='))
-        print("\n Loading the initial training model and log file")
-        print('[INFO] Print the initial training model expression')          
-        get_score_expression_from_file(model_save_path)
-    else:
-        print(f'[INFO]No MODEL FOR DIMENSION {args.TRAIN_WORKING_DIM} SAVED IN THIS PATH, it will be generated automatically')        
-        print(f'[DEBUG] About to set up logging to: {log_file}')
+        if (os.path.exists(model_save_path) and os.path.exists(log_file)
+                and (hooks is None or (hooks.OUT/'selected_candidate.pt').exists())):
+            print(f'[INFO] Model for dimension {args.TRAIN_WORKING_DIM} has already generated, just using for the second stage training:FEX'.center(60, '='))
+            print("\n Loading the initial training model and log file")
+            print('[INFO] Print the initial training model expression')          
+            get_score_expression_from_file(model_save_path)
+            if args.params_name == 'perturbed_cascade':
+                saved_seq = os.path.join(os.path.dirname(model_save_path), f'selected_sequence_{args.TRAIN_WORKING_DIM}.npy')
+                if not os.path.exists(saved_seq):
+                    import re
+                    best_loss, best_seq = None, None
+                    with open(model_save_path) as summary_file:
+                        for line in summary_file:
+                            match = re.search(r'Loss=([^,]+), Seq=\[([^\]]+)\]', line)
+                            if match is None:
+                                continue
+                            loss_value = float(match.group(1))
+                            sequence = [int(piece.strip()) for piece in match.group(2).split(',')]
+                            if best_loss is None or loss_value < best_loss:
+                                best_loss, best_seq = loss_value, sequence
+                    if best_seq is None:
+                        raise RuntimeError(f'No candidate sequence in {model_save_path}')
+                    np.save(saved_seq, np.asarray(best_seq, dtype=np.int64))
+        else:
+            print(f'[INFO]No MODEL FOR DIMENSION {args.TRAIN_WORKING_DIM} SAVED IN THIS PATH, it will be generated automatically')        
+            print(f'[DEBUG] About to set up logging to: {log_file}')
         
-        # Remove any existing handlers
-        for handler in logging.root.handlers[:]:
-            logging.root.removeHandler(handler)
+            # Remove any existing handlers
+            for handler in logging.root.handlers[:]:
+                logging.root.removeHandler(handler)
         
-        try:
-            # Set up logging to both file and console
-            logging.basicConfig(
-                         level=logging.INFO,
-                         format='%(asctime)s - %(levelname)s - %(message)s',
-                         handlers=([logging.StreamHandler(sys.stdout)] if transcript_path else
-                                   [logging.FileHandler(log_file, encoding='utf-8'),
-                                    logging.StreamHandler(sys.stdout)]))
-            print(f'[DEBUG] Logging setup completed successfully')
-        except Exception as e:
-            print(f'[ERROR] Failed to set up logging: {e}')
-            raise
+            try:
+                # Set up logging to both file and console
+                logging.basicConfig(
+                             level=logging.INFO,
+                             format='%(asctime)s - %(levelname)s - %(message)s',
+                             handlers=([logging.StreamHandler(sys.stdout)] if transcript_path else
+                                       [logging.FileHandler(log_file, encoding='utf-8'),
+                                        logging.StreamHandler(sys.stdout)]))
+                print(f'[DEBUG] Logging setup completed successfully')
+            except Exception as e:
+                print(f'[ERROR] Failed to set up logging: {e}')
+                raise
     
-        # Initialize best candidates pool
-        print("\n")
-        print('[INFO] Initialize the best candidates pool')
-        best_candidates_pool = []
-        best_loss = float('inf')
-        MAX_BEST_CANDIDATES = 20
+            # Initialize best candidates pool
+            print("\n")
+            print('[INFO] Initialize the best candidates pool')
+            best_candidates_pool = []
+            best_loss = float('inf')
+            MAX_BEST_CANDIDATES = 20
 
-        # dimension 1 need 10 EXPLORATION_ITERS
-        first_exploration = hooks.resume_search(pool, best_candidates_pool, controller, controller_optim, FEX, Candidate) if hooks is not None else 0
-        for explore_idx in range(first_exploration, EXPLORATION_ITERS):
-            print(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
-            logprint(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
+            # dimension 1 need 10 EXPLORATION_ITERS
+            first_exploration = hooks.resume_search(pool, best_candidates_pool, controller, controller_optim, FEX, Candidate) if hooks is not None else 0
+            for explore_idx in range(first_exploration, EXPLORATION_ITERS):
+                print(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
+                logprint(f'\n[INFO] Exploration {explore_idx + 1}/{EXPLORATION_ITERS}')
                 
-            controller_optim.zero_grad()
-            pmfs = controller(torch.zeros(CONTROLLER_INPUT_SIZE, device=DEVICE))
-            scores = torch.zeros(NUM_TREES, device=DEVICE)
+                controller_optim.zero_grad()
+                pmfs = controller(torch.zeros(CONTROLLER_INPUT_SIZE, device=DEVICE))
+                scores = torch.zeros(NUM_TREES, device=DEVICE)
                 
-                # Generate and train operator sequences
-            op_seqs = torch.zeros(NUM_TREES, NUM_NODES, dtype=torch.int, device=DEVICE)
-            trained_count = 0
+                    # Generate and train operator sequences
+                op_seqs = torch.zeros(NUM_TREES, NUM_NODES, dtype=torch.int, device=DEVICE)
+                trained_count = 0
                 
-            for tree_idx in range(NUM_TREES):
-                if hooks is not None:
-                    hooks.status(stage='search', exploration=explore_idx+1, tree=tree_idx+1,
-                                 total_trees=NUM_TREES, total_explorations=EXPLORATION_ITERS)
-                op_seqs[tree_idx, :] = sampler(pmfs, output=torch.zeros(NUM_NODES, dtype=torch.int, device=DEVICE))
-                print(f"Generated operator sequence {tree_idx}: {op_seqs[tree_idx, :].tolist()}")
-                if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
-                    model = FEX_with_force(op_seqs[tree_idx,:], dim=3).to(DEVICE)
-                else:
-                    model = FEX(op_seqs[tree_idx,:], dim=3).to(DEVICE)
-                model.apply(weights_init)
-                    
-                expression = model.expression_visualize()
-                parts = expression.split(') + (')
-                nonlinear_expr = parts[1].strip()
-
-                    
-                # Skip trivial expressions
-                if ("x1" not in nonlinear_expr and "x2" not in nonlinear_expr and "x3" not in nonlinear_expr) or \
-                    ("x1" in nonlinear_expr and "x2" not in nonlinear_expr and "x3" not in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
-                    ("x1" not in nonlinear_expr and "x2" in nonlinear_expr and "x3" not in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
-                    ("x1" not in nonlinear_expr and "x2" not in nonlinear_expr and "x3" in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
-                    ("x1" in nonlinear_expr and "x2" in nonlinear_expr and "x3" in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr):
-                    print(f"[INFO] Skipping model with trivial nonlinear expression: {expression}")
-                    logprint(f"[INFO] Skipping model with trivial nonlinear expression: {expression}")
-                    continue
-                
-                # Check for time variable in force term for cases using FEX_with_force
-                if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
-                    force_expr = parts[-1].strip()
-                    if "t" not in force_expr:
-                        print(f"[INFO] Skipping model with trivial time variable: {expression}")
-                        logprint(f"[INFO] Skipping model with trivial time variable: {expression}")
-                        continue
-                trained_count += 1
-                    
-                # Train the model
-                model_optim = torch.optim.Adam(model.parameters(), lr=FEX_LR)
-
-                for train_idx in range(TRAIN_EPOCHS_FIRST):
-                    model_optim.zero_grad()
-                    integration_args = Body4TrainIntegrationArgs(
-                        y0=dataset_tensor.to(DEVICE), 
-                        integration_func=model, 
-                        index=args.TRAIN_WORKING_DIM, 
-                        params_name=args.params_name,
-                    )
-                    
-                    du_pred, du_target = integrator.integrate(integration_args)
-                    loss = mse(du_pred, du_target)
-                    loss.backward()
-                    model_optim.step()
-                    
-                # LBFGS fine-tuning
-                lbfgs_optim = torch.optim.LBFGS(model.parameters(), lr=0.1, max_iter=20, max_eval=25,
-                                                   tolerance_grad=1e-7, tolerance_change=1e-9, history_size=50)
-                    
-                def lbfgs_closure():
-                    lbfgs_optim.zero_grad()
-                    integration_args = Body4TrainIntegrationArgs(
-                        y0=dataset_tensor.to(DEVICE), 
-                        integration_func=model, 
-                        index=args.TRAIN_WORKING_DIM, 
-                        params_name=args.params_name,
-                    )
-                    
-                    du_pred, du_target = integrator.integrate(integration_args)
-                    loss = mse(du_pred, du_target)               
-                    
-                    if torch.isnan(loss):
-                        return torch.tensor(1e6, requires_grad=True)
-                    loss.backward()
-                    return loss
-                    
-                # Run LBFGS
-                for _ in range(10):
-                    try:
-                        loss = lbfgs_optim.step(lbfgs_closure)
-                        if torch.isnan(loss):
-                            break
-                    except Exception:
-                        break
-                    
-                # Ensure loss is a tensor for consistent handling
-                if not isinstance(loss, torch.Tensor):
-                    loss = torch.tensor(loss, device=DEVICE)
-                    
-                # Apply noise level penalty if needed
-                if args.NOISE_LEVEL == 0:
-                    loss = 1e6 * loss
-                elif args.NOISE_LEVEL == 0.2:
-                    loss = 2e3 * loss
-                elif args.NOISE_LEVEL == 0.4:
-                    loss = 1e3 * loss
-                elif args.NOISE_LEVEL == 1:
-                    if args.params_name == 'periodic_cascade':
-                        if args.TRAIN_WORKING_DIM == 1:
-                            loss = (loss)
-                        elif args.TRAIN_WORKING_DIM == 2:
-                            loss = 20*(loss)
-                        elif args.TRAIN_WORKING_DIM == 3:
-                            loss = 20*(loss)
-                    elif args.params_name == 'random_cascade_deterministic':
-                        loss = 100*(loss)
+                for tree_idx in range(NUM_TREES):
+                    if hooks is not None:
+                        hooks.status(stage='search', exploration=explore_idx+1, tree=tree_idx+1,
+                                     total_trees=NUM_TREES, total_explorations=EXPLORATION_ITERS)
+                    op_seqs[tree_idx, :] = sampler(pmfs, output=torch.zeros(NUM_NODES, dtype=torch.int, device=DEVICE))
+                    print(f"Generated operator sequence {tree_idx}: {op_seqs[tree_idx, :].tolist()}")
+                    if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
+                        model = FEX_with_force(op_seqs[tree_idx,:], dim=3).to(DEVICE)
                     else:
-                        loss = 80*loss
-                # Calculate score and add to pool
-                if not math.isnan(loss.item()):
-                    scores[tree_idx] = 1 / (1 + torch.sqrt(loss))
-                else:
-                    scores[tree_idx] = 0.
+                        model = FEX(op_seqs[tree_idx,:], dim=3).to(DEVICE)
+                    model.apply(weights_init)
                     
-                # Assert that the model's op_seq matches the op_seq being saved
-                assert (model.op_seq == op_seqs[tree_idx,:]).all(), "Mismatch between model and op_seq!"
-                pool.add(scores[tree_idx], model, loss.item(), op_seqs[tree_idx,:].tolist())
+                    expression = model.expression_visualize()
+                    parts = expression.split(') + (')
+                    nonlinear_expr = parts[1].strip()
+
                     
-                # Print current model info
-                print("\n"+"="*60)
-                print(f"[INFO] Model {tree_idx + 1}")
-                print(f"Expression: {model.expression_visualize()}")
-                print(f"Expression simplified: {model.expression_visualize_simplified()}")
-                print(f"Loss: {loss.item():.6f}")
-                print(f"Score: {scores[tree_idx]:.6f}")
-                print(f"Operator sequence: {op_seqs[tree_idx,:].tolist()}")
-                print("="*60)
+                    # Skip trivial expressions
+                    if ("x1" not in nonlinear_expr and "x2" not in nonlinear_expr and "x3" not in nonlinear_expr) or \
+                        ("x1" in nonlinear_expr and "x2" not in nonlinear_expr and "x3" not in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
+                        ("x1" not in nonlinear_expr and "x2" in nonlinear_expr and "x3" not in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
+                        ("x1" not in nonlinear_expr and "x2" not in nonlinear_expr and "x3" in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr) or \
+                        ("x1" in nonlinear_expr and "x2" in nonlinear_expr and "x3" in nonlinear_expr and "**" not in nonlinear_expr and "sin" not in nonlinear_expr and "cos" not in nonlinear_expr and "exp" not in nonlinear_expr):
+                        print(f"[INFO] Skipping model with trivial nonlinear expression: {expression}")
+                        logprint(f"[INFO] Skipping model with trivial nonlinear expression: {expression}")
+                        continue
+                
+                    # Check for time variable in force term for cases using FEX_with_force
+                    if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
+                        force_expr = parts[-1].strip()
+                        if "t" not in force_expr:
+                            print(f"[INFO] Skipping model with trivial time variable: {expression}")
+                            logprint(f"[INFO] Skipping model with trivial time variable: {expression}")
+                            continue
+                    trained_count += 1
+                    
+                    # Train the model
+                    model_optim = torch.optim.Adam(model.parameters(), lr=FEX_LR)
+
+                    for train_idx in range(TRAIN_EPOCHS_FIRST):
+                        model_optim.zero_grad()
+                        integration_args = Body4TrainIntegrationArgs(
+                            y0=dataset_tensor.to(DEVICE), 
+                            integration_func=model, 
+                            index=args.TRAIN_WORKING_DIM, 
+                            params_name=args.params_name,
+                        )
+                    
+                        du_pred, du_target = integrator.integrate(integration_args)
+                        loss = mse(du_pred, du_target)
+                        loss.backward()
+                        model_optim.step()
+                    
+                    # LBFGS fine-tuning
+                    lbfgs_optim = torch.optim.LBFGS(model.parameters(), lr=0.1, max_iter=20, max_eval=25,
+                                                       tolerance_grad=1e-7, tolerance_change=1e-9, history_size=50)
+                    
+                    def lbfgs_closure():
+                        lbfgs_optim.zero_grad()
+                        integration_args = Body4TrainIntegrationArgs(
+                            y0=dataset_tensor.to(DEVICE), 
+                            integration_func=model, 
+                            index=args.TRAIN_WORKING_DIM, 
+                            params_name=args.params_name,
+                        )
+                    
+                        du_pred, du_target = integrator.integrate(integration_args)
+                        loss = mse(du_pred, du_target)               
+                    
+                        if torch.isnan(loss):
+                            return torch.tensor(1e6, requires_grad=True)
+                        loss.backward()
+                        return loss
+                    
+                    # Run LBFGS
+                    for _ in range(10):
+                        try:
+                            loss = lbfgs_optim.step(lbfgs_closure)
+                            if torch.isnan(loss):
+                                break
+                        except Exception:
+                            break
+                    
+                    # Ensure loss is a tensor for consistent handling
+                    if not isinstance(loss, torch.Tensor):
+                        loss = torch.tensor(loss, device=DEVICE)
+                    
+                    # Apply noise level penalty if needed
+                    if args.NOISE_LEVEL == 0:
+                        loss = 1e6 * loss
+                    elif args.NOISE_LEVEL == 0.2:
+                        loss = 2e3 * loss
+                    elif args.NOISE_LEVEL == 0.4:
+                        loss = 1e3 * loss
+                    elif args.NOISE_LEVEL == 1:
+                        if args.params_name == 'periodic_cascade':
+                            if args.TRAIN_WORKING_DIM == 1:
+                                loss = (loss)
+                            elif args.TRAIN_WORKING_DIM == 2:
+                                loss = 20*(loss)
+                            elif args.TRAIN_WORKING_DIM == 3:
+                                loss = 20*(loss)
+                        elif args.params_name == 'random_cascade_deterministic':
+                            loss = 100*(loss)
+                        else:
+                            loss = 80*loss
+                    # Calculate score and add to pool
+                    if not math.isnan(loss.item()):
+                        scores[tree_idx] = 1 / (1 + torch.sqrt(loss))
+                    else:
+                        scores[tree_idx] = 0.
+                    
+                    # Assert that the model's op_seq matches the op_seq being saved
+                    assert (model.op_seq == op_seqs[tree_idx,:]).all(), "Mismatch between model and op_seq!"
+                    pool.add(scores[tree_idx], model, loss.item(), op_seqs[tree_idx,:].tolist())
+                    
+                    # Print current model info
+                    print("\n"+"="*60)
+                    print(f"[INFO] Model {tree_idx + 1}")
+                    print(f"Expression: {model.expression_visualize()}")
+                    print(f"Expression simplified: {model.expression_visualize_simplified()}")
+                    print(f"Loss: {loss.item():.6f}")
+                    print(f"Score: {scores[tree_idx]:.6f}")
+                    print(f"Operator sequence: {op_seqs[tree_idx,:].tolist()}")
+                    print("="*60)
                     
                    
                     
-                logprint("\n"+"="*60)
-                logprint(f"[INFO] Model {tree_idx + 1}")
-                logprint(f"Expression: {model.expression_visualize()}")
-                logprint(f"Expression simplified: {model.expression_visualize_simplified()}")
-                logprint(f"Loss: {loss.item():.6f}")
-                logprint(f"Score: {scores[tree_idx]:.6f}")
-                logprint(f"Operator sequence: {op_seqs[tree_idx,:].tolist()}")
-                logprint("="*60)
-            # Controller update
-            scores_detached = scores.cpu().detach().numpy()
-            scores_upper_quantile = np.percentile(scores_detached, q=(1 - CONTROLLER_TOP_SAMPLES_FRACTION), method=CONTROLLER_QUANTILE_METHOD)
-            indicator_upper_quantile = (scores_detached >= scores_upper_quantile).astype(int)
+                    logprint("\n"+"="*60)
+                    logprint(f"[INFO] Model {tree_idx + 1}")
+                    logprint(f"Expression: {model.expression_visualize()}")
+                    logprint(f"Expression simplified: {model.expression_visualize_simplified()}")
+                    logprint(f"Loss: {loss.item():.6f}")
+                    logprint(f"Score: {scores[tree_idx]:.6f}")
+                    logprint(f"Operator sequence: {op_seqs[tree_idx,:].tolist()}")
+                    logprint("="*60)
+                # Controller update
+                scores_detached = scores.cpu().detach().numpy()
+                scores_upper_quantile = np.percentile(scores_detached, q=(1 - CONTROLLER_TOP_SAMPLES_FRACTION), method=CONTROLLER_QUANTILE_METHOD)
+                indicator_upper_quantile = (scores_detached >= scores_upper_quantile).astype(int)
                 
-            sum_log_probs = torch.zeros(NUM_TREES, device=DEVICE)
-            log_pmfs = [torch.log(pmf) for pmf in pmfs]
-            for tree_idx, ops in enumerate(op_seqs):
-                for pmf_idx, op in enumerate(ops):
-                    log_prob = log_pmfs[pmf_idx][op]
-                    sum_log_probs[tree_idx] += log_prob
+                sum_log_probs = torch.zeros(NUM_TREES, device=DEVICE)
+                log_pmfs = [torch.log(pmf) for pmf in pmfs]
+                for tree_idx, ops in enumerate(op_seqs):
+                    for pmf_idx, op in enumerate(ops):
+                        log_prob = log_pmfs[pmf_idx][op]
+                        sum_log_probs[tree_idx] += log_prob
                 
-            scores_detached = torch.from_numpy(scores_detached).to(DEVICE)
-            indicator_upper_quantile = torch.from_numpy(indicator_upper_quantile).to(DEVICE)
+                scores_detached = torch.from_numpy(scores_detached).to(DEVICE)
+                indicator_upper_quantile = torch.from_numpy(indicator_upper_quantile).to(DEVICE)
                 
-            controller_loss = -(1 / CONTROLLER_TOP_SAMPLES_FRACTION) * torch.mean((scores_detached - scores_upper_quantile) * indicator_upper_quantile * sum_log_probs)
-            controller_loss.backward()
-            controller_optim.step()
+                controller_loss = -(1 / CONTROLLER_TOP_SAMPLES_FRACTION) * torch.mean((scores_detached - scores_upper_quantile) * indicator_upper_quantile * sum_log_probs)
+                controller_loss.backward()
+                controller_optim.step()
                 
-            # Log exploration results
-            logprint(f"Trained {trained_count}/{NUM_TREES} sequences")
-            logprint(f"Best loss in pool: {min([c.error for c in pool]):.6f}")
-            print(f"Trained {trained_count}/{NUM_TREES} sequences")
-            print(f"Best loss in pool: {min([c.error for c in pool]):.6f}")
+                # Log exploration results
+                logprint(f"Trained {trained_count}/{NUM_TREES} sequences")
+                print(f"Trained {trained_count}/{NUM_TREES} sequences")
+                if len(pool) == 0:
+                    logprint("Best loss in pool: none (every tree was skipped or non-finite)")
+                    print("Best loss in pool: none (every tree was skipped or non-finite)")
+                else:
+                    logprint(f"Best loss in pool: {min([c.error for c in pool]):.6f}")
+                    print(f"Best loss in pool: {min([c.error for c in pool]):.6f}")
                 
-            # Update best candidates pool
-            for candidate_ in pool:
-                # This robustness case must not be restricted to the known quadratic answer.
+                # Update best candidates pool
                 if args.params_name == 'perturbed_cascade':
-                    if np.isfinite(candidate_.error):
-                        best_candidates_pool.append(candidate_)
-                    continue
-                current_loss = candidate_.error
-                current_expr = candidate_.get_expression()  # Use the stored expression
-                current_score = candidate_.score  # assuming .score exists
+                    # The rational perturbation is not in the quadratic whitelist used by the other regimes.
+                    chosen = {}
+                    for candidate_ in pool:
+                        if not np.isfinite(candidate_.error):
+                            continue
+                        key = tuple(int(v) for v in candidate_.action)
+                        previous = chosen.get(key)
+                        if previous is None or candidate_.error < previous.error:
+                            chosen[key] = candidate_
+                    best_candidates_pool = sorted(chosen.values(), key=lambda c: c.error)[:MAX_BEST_CANDIDATES]
+                for candidate_ in ([] if args.params_name == 'perturbed_cascade' else pool):
+                    current_loss = candidate_.error
+                    current_expr = candidate_.get_expression()  # Use the stored expression
+                    current_score = candidate_.score  # assuming .score exists
                             
-                # Check if expression follows the allowed terms for this dimension
-                if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
-                    # For periodic_cascade and random_cascade_deterministic, use a modified check that allows sin, cos, exp
-                    check_result = check_allowed_terms_periodic_cascade(current_expr, args.TRAIN_WORKING_DIM)
-                else:
-                    check_result = check_allowed_terms(current_expr, args.TRAIN_WORKING_DIM)
-                if not check_result['valid']:
-                    continue
-                elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
-                    # For periodic_cascade and random_cascade_deterministic, check for time-dependent forcing term
-                    if 't' not in current_expr:
-                        continue
-                    # Also check for the required interaction terms
-                    if args.TRAIN_WORKING_DIM == 1 and not ('x2*x3' in check_result['terms_present'] or 'x2x3' in check_result['terms_present']):
-                        continue
-                    elif args.TRAIN_WORKING_DIM == 2 and not ('x1*x3' in check_result['terms_present'] or 'x1x3' in check_result['terms_present']):
-                        continue
-                    elif args.TRAIN_WORKING_DIM == 3 and not ('x1*x2' in check_result['terms_present'] or 'x1x2' in check_result['terms_present']):
-                        continue
+                    # Check if expression follows the allowed terms for this dimension
+                    if args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
+                        # For periodic_cascade and random_cascade_deterministic, use a modified check that allows sin, cos, exp
+                        check_result = check_allowed_terms_periodic_cascade(current_expr, args.TRAIN_WORKING_DIM)
                     else:
-                        best_candidates_pool.append(candidate_)
-                else:
-                    # Regular logic for other cases
-                    if args.TRAIN_WORKING_DIM == 1 and not ('x2*x3' in check_result['terms_present'] or 'x2x3' in check_result['terms_present']):
+                        check_result = check_allowed_terms(current_expr, args.TRAIN_WORKING_DIM)
+                    if not check_result['valid']:
                         continue
-                    elif args.TRAIN_WORKING_DIM == 2 and not ('x1*x3' in check_result['terms_present'] or 'x1x3' in check_result['terms_present']):
-                        continue
-                    elif args.TRAIN_WORKING_DIM == 3 and not ('x1*x2' in check_result['terms_present'] or 'x1x2' in check_result['terms_present']):
-                        continue
+                    elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
+                        # For periodic_cascade and random_cascade_deterministic, check for time-dependent forcing term
+                        if 't' not in current_expr:
+                            continue
+                        # Also check for the required interaction terms
+                        if args.TRAIN_WORKING_DIM == 1 and not ('x2*x3' in check_result['terms_present'] or 'x2x3' in check_result['terms_present']):
+                            continue
+                        elif args.TRAIN_WORKING_DIM == 2 and not ('x1*x3' in check_result['terms_present'] or 'x1x3' in check_result['terms_present']):
+                            continue
+                        elif args.TRAIN_WORKING_DIM == 3 and not ('x1*x2' in check_result['terms_present'] or 'x1x2' in check_result['terms_present']):
+                            continue
+                        else:
+                            best_candidates_pool.append(candidate_)
                     else:
-                        best_candidates_pool.append(candidate_)
-            # Print current pool status
-            print("\n"+"="*60)
-            print(f"\n[INFO] Current Pool Status ({len(pool)} candidates):")
-            print("Pool Selection:")
-            pool_list = sorted(list(pool), key=lambda c: c.score, reverse=True)
-            # Print top 50
-            for idx, candidate_ in enumerate(pool_list[:50]):
-                print(f"  {idx + 1}. Score: {candidate_.score:.6f}, Loss: {candidate_.error:.6f}, Seq: {candidate_.action}, Expression={candidate_.get_expression()}")
+                        # Regular logic for other cases
+                        if args.TRAIN_WORKING_DIM == 1 and not ('x2*x3' in check_result['terms_present'] or 'x2x3' in check_result['terms_present']):
+                            continue
+                        elif args.TRAIN_WORKING_DIM == 2 and not ('x1*x3' in check_result['terms_present'] or 'x1x3' in check_result['terms_present']):
+                            continue
+                        elif args.TRAIN_WORKING_DIM == 3 and not ('x1*x2' in check_result['terms_present'] or 'x1x2' in check_result['terms_present']):
+                            continue
+                        else:
+                            best_candidates_pool.append(candidate_)
+                # Print current pool status
+                print("\n"+"="*60)
+                print(f"\n[INFO] Current Pool Status ({len(pool)} candidates):")
+                print("Pool Selection:")
+                pool_list = sorted(list(pool), key=lambda c: c.score, reverse=True)
+                # Print top 50
+                for idx, candidate_ in enumerate(pool_list[:50]):
+                    print(f"  {idx + 1}. Score: {candidate_.score:.6f}, Loss: {candidate_.error:.6f}, Seq: {candidate_.action}, Expression={candidate_.get_expression()}")
                 
-            print("\n")
-            print("Best Candidate Pool Selection:")
-            for idx,  candidate_ in enumerate(best_candidates_pool):
-                # Assert that each candidate's model op_seq matches its action
-                assert (candidate_.model.op_seq == torch.tensor(candidate_.action, device=candidate_.model.op_seq.device)).all(), f"Mismatch between candidate {idx+1} model and action!"
-                print(f"  {idx + 1}. Loss: {candidate_.error:.6f}, Seq: {candidate_.action}, Expression={candidate_.get_expression()}")
-            print("=" * 60)
+                print("\n")
+                print("Best Candidate Pool Selection:")
+                for idx,  candidate_ in enumerate(best_candidates_pool):
+                    # Assert that each candidate's model op_seq matches its action
+                    assert (candidate_.model.op_seq == torch.tensor(candidate_.action, device=candidate_.model.op_seq.device)).all(), f"Mismatch between candidate {idx+1} model and action!"
+                    print(f"  {idx + 1}. Loss: {candidate_.error:.6f}, Seq: {candidate_.action}, Expression={candidate_.get_expression()}")
+                print("=" * 60)
             
-            if hooks is not None:
-                hooks.save_search(pool, best_candidates_pool, controller, controller_optim, explore_idx+1)
+                if hooks is not None:
+                    hooks.save_search(pool, best_candidates_pool, controller, controller_optim, explore_idx+1)
 
-        # Select best candidate
-        logprint(f"\nBest candidates found: {len(best_candidates_pool)}")
-        print(f"\nBest candidates found: {len(best_candidates_pool)}")
-        for idx, candidate_ in enumerate(best_candidates_pool):
-            logprint(f"Candidate {idx + 1}: Loss={candidate_.error:.6f}, Seq={candidate_.action}")
-            print(f"Candidate {idx + 1}: Loss={candidate_.error:.6f}, Seq={candidate_.action}")
-            
-        # Create save directory if it doesn't exist
-        save_dir = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}")
-        os.makedirs(save_dir, exist_ok=True)
-        summary_path = os.path.join(save_dir, f"best_candidates_pool_summary_{args.TRAIN_WORKING_DIM}.txt")
-        # Write summary
-        with open(summary_path, "w") as f:
+            # Select best candidate
+            logprint(f"\nBest candidates found: {len(best_candidates_pool)}")
+            print(f"\nBest candidates found: {len(best_candidates_pool)}")
             for idx, candidate_ in enumerate(best_candidates_pool):
-                f.write(f"Candidate {idx + 1}: Score={candidate_.score:.6f}, Loss={candidate_.error:.6f}, Seq={candidate_.action}, Expr={candidate_.get_expression()}\n")
+                logprint(f"Candidate {idx + 1}: Loss={candidate_.error:.6f}, Seq={candidate_.action}")
+                print(f"Candidate {idx + 1}: Loss={candidate_.error:.6f}, Seq={candidate_.action}")
+            
+            # Create save directory if it doesn't exist
+            save_dir = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}")
+            os.makedirs(save_dir, exist_ok=True)
+            summary_path = os.path.join(save_dir, f"best_candidates_pool_summary_{args.TRAIN_WORKING_DIM}.txt")
+            # Write summary
+            with open(summary_path, "w") as f:
+                for idx, candidate_ in enumerate(best_candidates_pool):
+                    f.write(f"Candidate {idx + 1}: Score={candidate_.score:.6f}, Loss={candidate_.error:.6f}, Seq={candidate_.action}, Expr={candidate_.get_expression()}\n")
 
-        print(f"[INFO] best_candidates_pool_summary saved to {summary_path}")
-        logprint(f"[INFO] best_candidates_pool_summary saved to {summary_path}")
-        # Use best candidate by default (or add user selection if needed)
-        best_candidate = min(best_candidates_pool, key=lambda c: c.error)
-        if hooks is not None:
-            hooks.save_selected(best_candidate)
-        optimal_idx = best_candidate.action
-        # Assert that the best candidate's model op_seq matches its action
-        assert (best_candidate.model.op_seq == torch.tensor(best_candidate.action, device=best_candidate.model.op_seq.device)).all(), "Mismatch between best_candidate model and action!"
-        logprint(f"Selected: Loss={best_candidate.error:.6f}, Expression={best_candidate.get_expression()}")
-        print(f"Selected: Loss={best_candidate.error:.6f}, Expression={best_candidate.get_expression()}")
+            print(f"[INFO] best_candidates_pool_summary saved to {summary_path}")
+            logprint(f"[INFO] best_candidates_pool_summary saved to {summary_path}")
+            if not best_candidates_pool:
+                raise RuntimeError(
+                    f'No finite FEX candidate for dimension {args.TRAIN_WORKING_DIM}. '
+                    'Increase NUM_TREES or EXPLORATION_ITERS and run this dimension again.'
+                )
+            # Use best candidate by default (or add user selection if needed)
+            best_candidate = min(best_candidates_pool, key=lambda c: c.error)
+            np.save(
+                os.path.join(save_dir, f'selected_sequence_{args.TRAIN_WORKING_DIM}.npy'),
+                np.asarray(best_candidate.action, dtype=np.int64),
+            )
+            if hooks is not None:
+                hooks.save_selected(best_candidate)
+            optimal_idx = best_candidate.action
+            # Assert that the best candidate's model op_seq matches its action
+            assert (best_candidate.model.op_seq == torch.tensor(best_candidate.action, device=best_candidate.model.op_seq.device)).all(), "Mismatch between best_candidate model and action!"
+            logprint(f"Selected: Loss={best_candidate.error:.6f}, Expression={best_candidate.get_expression()}")
+            print(f"Selected: Loss={best_candidate.error:.6f}, Expression={best_candidate.get_expression()}")
 
             
-        logprint(f"[INFO] Now we need to train the integrated FEX model")
-        print(f"[INFO] Now we need to train the integrated FEX model")
-else:
+            logprint(f"[INFO] Now we need to train the integrated FEX model")
+            print(f"[INFO] Now we need to train the integrated FEX model")
+if run_integrated:
     print("\n"+"="*60)
     print("[INFO] Loading FEX models from previous stage...")
     # Ask user whether to train everything in second stage or skip to calculate the measurements
@@ -937,7 +994,11 @@ else:
     for dim in range(1, dimension+1):
         print(f'\nSelecting for dimension {dim}...')
         file_path = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}", f'best_candidates_pool_summary_{dim}.txt')
-        if hooks is not None:
+        saved_seq = os.path.join(args.LOG_SAVE_PATH, f"noise_{args.NOISE_LEVEL}", f'selected_sequence_{dim}.npy')
+        if args.params_name == 'perturbed_cascade' and os.path.exists(saved_seq):
+            selected_sequence = np.load(saved_seq).astype(int).tolist()
+            print(f"[INFO] Dimension {dim} uses the minimum-loss sequence {selected_sequence}")
+        elif hooks is not None:
             selected_path = Path(args.LOG_SAVE_PATH)/f'dimension_{dim}'/'selected_candidate.pt'
             selected_sequence = torch.load(selected_path, map_location='cpu', weights_only=False)['action']
         else:
@@ -1010,6 +1071,8 @@ else:
                     expr = model.expression_visualize_simplified()
                     coeffs = extract_coefficients_from_expr(expr, dim)
                     for term, value in coeffs.items():
+                        if value is None or term not in coefficents_history[dim]:
+                            continue
                         coefficents_history[dim][term].append(value)
                 #print(f"the coefficents_history is {coefficents_history}")
             if train_idx % 100 == 0:

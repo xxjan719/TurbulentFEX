@@ -280,6 +280,7 @@ def FEX_model_ground_truth_cascade(x):
 
 # Global cache for expressions to avoid reading file multiple times
 _expression_cache = {}
+ANNOUNCE_EXPRESSIONS = True
 
 def FEX_model_learned(x, 
              model_name =  'MC_triad',
@@ -341,10 +342,11 @@ def FEX_model_learned(x,
         with open(expr_file, 'r') as f:
             lines = f.readlines()
         
-        print(f"\n[INFO] Reading learned expressions from: {expr_file}")
-        print("="*60)
-        print("LEARNED FEX EXPRESSIONS:")
-        print("="*60)
+        if ANNOUNCE_EXPRESSIONS:
+            print(f"\n[INFO] Reading learned expressions from: {expr_file}")
+            print("="*60)
+            print("LEARNED FEX EXPRESSIONS:")
+            print("="*60)
             
         for line in lines:
             if line.startswith('dimension_'):
@@ -354,9 +356,10 @@ def FEX_model_learned(x,
                     dim_name = parts[0]
                     expr_str = parts[1]
                     expressions[dim_name] = expr_str
-                    print(f"{dim_name}: {expr_str}")
-        
-        print("="*60)
+                    if ANNOUNCE_EXPRESSIONS:
+                        print(f"{dim_name}: {expr_str}")
+        if ANNOUNCE_EXPRESSIONS:
+            print("="*60)
         
         if not expressions:
             raise ValueError(f"No expressions found in {expr_file}")

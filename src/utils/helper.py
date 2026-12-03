@@ -337,6 +337,44 @@ def weights_init(m):
             torch.nn.init.zeros_(m.bias)
 
 
+def flatten_trajectory_samples(values):
+    """Convert (trajectory, component, time) to rows of simultaneous components."""
+    values = np.asarray(values)
+    if values.ndim != 3:
+        raise ValueError('Expected (trajectory, component, time) data')
+    return values.transpose(0, 2, 1).reshape(-1, values.shape[1])
+
+
+def pair_gaussian_residuals(gaussian, residuals):
+    """Pair two sample sets by recursively matching coordinate ranks.
+
+    Preserves every input and residual sample exactly once. Unlike sorting only
+    radii, this also aligns directions for supervised residual-map training.
+    No ground-truth distribution parameters are used.
+    """
+    gaussian, residuals = np.asarray(gaussian), np.asarray(residuals)
+    if gaussian.ndim != 2 or gaussian.shape != residuals.shape or not len(gaussian):
+        raise ValueError('Gaussian and residual samples must have matching nonempty (N,d) shapes')
+    if not np.isfinite(gaussian).all() or not np.isfinite(residuals).all():
+        raise ValueError('Nonfinite residual-map training samples')
+    reference = (residuals-residuals.mean(0)) / np.maximum(residuals.std(0), 1e-12)
+    source = (gaussian-gaussian.mean(0)) / np.maximum(gaussian.std(0), 1e-12)
+    assignment = np.empty(len(source), dtype=np.int64)
+    pending = [(np.arange(len(source)), np.arange(len(reference)), 0)]
+    while pending:
+        left, right, depth = pending.pop()
+        if len(left) == 1:
+            assignment[left[0]] = right[0]
+            continue
+        axis = depth % source.shape[1]
+        left = left[np.argsort(source[left, axis], kind='stable')]
+        right = right[np.argsort(reference[right, axis], kind='stable')]
+        mid = len(left) // 2
+        pending.extend(((left[:mid], right[:mid], depth+1),
+                        (left[mid:], right[mid:], depth+1)))
+    return residuals[assignment]
+
+
 class ResidualVAE(nn.Module):
     """
     Standard VAE for residual increments R in R^{data_dim}.
@@ -915,6 +953,216 @@ def simplify_expression_for_periodic_cascade(expr: str, dim: int) -> str:
     return simplified
 
 
+def quadratic_dictionary(x):
+    """Full degree-two dictionary, shared by all three output equations."""
+    a, b, c = np.asarray(x).T
+    return np.column_stack((np.ones(len(x)), a, b, c, a*a, a*b, a*c, b*b, b*c, c*c))
+
+
+def fit_quadratic_gaussian_baseline(dataset, h=0.01, chunk=10):
+    """OLS on increments/h; full Gaussian residual MLE at each timestamp.
+
+    Plain OLS has 30 free coefficients and no physical constraints. Its optional
+    feedback variant uses the existing constrained/pruned refit, then refits all
+    timestamp Gaussians. No ground-truth coefficients or noise enter either fit.
+    """
+    import sympy as sp
+    from .feedback_refit import XS, _chunks, feedback_refit
+    data = np.asarray(dataset)
+    if data.ndim != 3 or data.shape[1] != 3 or data.shape[0] < 2 or data.shape[2] < 2:
+        raise ValueError('Expected at least two trajectories, shape (M,3,N+1)')
+    data = data[np.isfinite(data).all(axis=(1, 2))]
+    if len(data) < 2:
+        raise ValueError('Insufficient finite trajectories for Gaussian covariance fitting')
+    gram, rhs, count = np.zeros((10, 10)), np.zeros((10, 3)), 0
+    for x, _, y in _chunks(data, h, chunk=chunk):
+        phi = quadratic_dictionary(x)
+        gram += phi.T @ phi
+        rhs += phi.T @ y
+        count += len(x)
+    scale = np.sqrt(np.maximum(np.diag(gram) / count, np.finfo(float).tiny))
+    scaled_gram = gram / np.outer(scale, scale)
+    coefficients = (np.linalg.pinv(scaled_gram) @ (rhs / scale[:, None])) / scale[:, None]
+    a, b, c = XS
+    terms = (sp.Integer(1), a, b, c, a*a, a*b, a*c, b*b, b*c, c*c)
+    expressions = [sum(sp.Float(coefficients[j, i])*term for j, term in enumerate(terms)) for i in range(3)]
+
+    def gaussian_fit(coef):
+        means = np.empty((data.shape[2]-1, 3))
+        covariances = np.empty((len(means), 3, 3))
+        for n in range(len(means)):
+            r = data[:, :, n+1] - data[:, :, n] - h*(quadratic_dictionary(data[:, :, n]) @ coef)
+            means[n] = r.mean(axis=0)
+            centered = r - means[n]
+            covariances[n] = centered.T @ centered / len(r)  # Gaussian MLE, not diffusion covariance
+        return means, covariances
+
+    means, covariances = gaussian_fit(coefficients)
+    centered_means = means - means.mean(axis=0)
+    pooled = covariances.mean(axis=0) + centered_means.T @ centered_means / len(means)
+    sigma = pooled * count / (count-1) / h
+    refined, feedback_report = feedback_refit(data, expressions, h, sigma,
+        energy=True, skew=True, single='zero', prune=True, alpha=.01,
+        tune_frequency=False, chunk=chunk)
+    corrected = np.array([[float(sp.Poly(expr, *XS).coeff_monomial(term))
+                          for expr in refined] for term in terms])
+    corrected_means, corrected_covariances = gaussian_fit(corrected)
+    if not all(np.isfinite(v).all() for v in (coefficients, corrected, means, covariances,
+                                             corrected_means, corrected_covariances)):
+        raise FloatingPointError('Nonfinite regression/Gaussian fit')
+    return dict(coefficients=coefficients, means=means, covariances=covariances,
+                feedback_coefficients=corrected, feedback_means=corrected_means,
+                feedback_covariances=corrected_covariances,
+                expressions=expressions, feedback_expressions=refined,
+                report=dict(trajectories=len(data), increments=count, h=h,
+                            dictionary=[str(t) for t in terms],
+                            rank=int(np.linalg.matrix_rank(scaled_gram)),
+                            scaled_gram_condition=float(np.linalg.cond(scaled_gram)),
+                            pooled_diffusion_covariance=sigma.tolist(),
+                            feedback=feedback_report))
+
+
+def quadratic_gaussian_rollouts(args, fitted):
+    """OLS/Gaussian before and after feedback. The timestamp fit is not extrapolated."""
+    from Example.MC_triad.MC_triad import params_init, MC_triad_initial_value
+    dt = .01
+    steps = min(int(round(args.DISCUSSION_END_TIME / dt)), len(fitted['means']))
+    print(f'[Gaussian baseline] Fitted support ends at t={len(fitted["means"])*dt:g}; plotting to t={steps*dt:g}, without extrapolation.')
+    params = params_init(args.params_name)
+    tmM = build_tmM_eval(steps, params, args.params_name)
+    tmS = np.zeros(steps, dtype=np.float64)
+    if params.get('tmS') is not None:
+        src = np.asarray(params['tmS'], dtype=np.float64).ravel()
+        if len(src) >= steps:
+            tmS = src[:steps]
+        elif len(src):
+            tmS = np.tile(src, int(np.ceil(steps / len(src))))[:steps]
+    rng = np.random.RandomState(args.SEED)
+    m0, var0 = MC_triad_initial_value()
+    initial = rng.normal(loc=m0, scale=np.sqrt(var0), size=(args.DISCUSSION_TRAJECTORIES, 3))
+    states = {key: initial.copy() for key in ('gt', 'ols_raw', 'ols_calibrated',
+                                             'feedback_raw', 'feedback_calibrated')}
+    packs = {key: dict(Time_ind=np.arange(steps+1)*dt,
+                       mean=np.empty((3, steps+1), dtype=np.float32),
+                       cov=np.empty((3, 3, steps+1), dtype=np.float32),
+                       moment3=np.zeros((3, 3, 3, steps+1), dtype=np.float32)) for key in states}
+    selected = ((0, 1, 2), (0, 1, 1), (0, 2, 2), (1, 1, 2))
+    want_ho = bool(getattr(args, 'DISCUSSION_PRECOMPUTE_HIGH_ORDER_MOMENTS', False))
+    ho_orders = ((4, MOMENT_4_INDICES), (5, MOMENT_5_INDICES),
+                 (6, MOMENT_6_INDICES), (7, MOMENT_7_INDICES))
+    if want_ho:
+        for pack in packs.values():
+            pack['high_order'] = {order: np.zeros((len(index), steps + 1), dtype=np.float32)
+                                   for order, index in ho_orders}
+
+    def record(key, n):
+        x, pack = states[key], packs[key]
+        if not np.isfinite(x).all():
+            raise FloatingPointError(f'{key} rollout diverged at t={n*dt}')
+        mean = x.mean(axis=0)
+        pack['mean'][:, n] = mean
+        pack['cov'][:, :, n] = np.cov(x, rowvar=False)
+        for i, j, k in selected:
+            pack['moment3'][i, j, k, n] = np.mean((x[:, i]-mean[i])*(x[:, j]-mean[j])*(x[:, k]-mean[k]))
+        if want_ho:
+            for order, index in ho_orders:
+                pack['high_order'][order][:, n] = compute_selected_nth_order_moments(x, index)
+
+    roots = {}
+    for prefix in ('', 'feedback_'):
+        covariance = fitted[prefix+'covariances']
+        values, vectors = np.linalg.eigh(covariance)
+        if np.min(values) < -1e-10:
+            raise ValueError('Fitted Gaussian covariance is not positive semidefinite')
+        roots[prefix] = (vectors*np.sqrt(np.maximum(values, 0))[:, None, :]) @ vectors.transpose(0, 2, 1)
+    for key in states:
+        record(key, 0)
+    L, G, B = (np.asarray(params[k], dtype=np.float64) for k in ('L', 'G', 'B'))
+    SS0 = np.asarray(params['SS'], dtype=np.float64)
+    SSt = np.asarray(params['SSt'], dtype=np.float64)
+    for n in range(steps):
+        z = rng.randn(len(initial), 3).astype(np.float64)
+        x = states['gt']
+        force = tmM[n]
+        k1 = (L @ x.T).T - x @ G + Buu(B, x, x) + force
+        u1 = x + dt*k1
+        k2 = (L @ u1.T).T - u1 @ G + Buu(B, u1, u1) + force
+        SS = SS0 + tmS[n]**2 * (SSt - SS0)
+        states['gt'] = x + dt*(k1+k2)/2 + np.sqrt(dt)*args.NOISE_LEVEL*(z @ SS)
+        simple = np.sqrt(dt)*args.NOISE_LEVEL*(z.astype(np.float32) @ SS.astype(np.float32))
+        for key in states:
+            if key == 'gt':
+                continue
+            prefix = 'feedback_' if key.startswith('feedback') else ''
+            noise = fitted[prefix+'means'][n] + z @ roots[prefix][n].T
+            if key.endswith('_calibrated'):
+                std = noise.std(axis=0)
+                noise = (noise-noise.mean(axis=0))*np.where(std > 1e-12, simple.std(axis=0)/std, 1) + simple.mean(axis=0)
+            x, coef = states[key], fitted[prefix+'coefficients']
+            k1 = quadratic_dictionary(x) @ coef
+            k2 = quadratic_dictionary(x+dt*k1) @ coef
+            states[key] = x + dt*(k1+k2)/2 + noise
+        for key in states:
+            record(key, n+1)
+        if (n+1) % 100 == 0:
+            print(f'[Gaussian baseline] t={(n+1)*dt:g}/{steps*dt:g}', flush=True)
+    return packs
+
+
+def gaussian_baseline_for_case(args, case_dir):
+    """OLS Gaussian and feedback-OLS Gaussian for one case, on the fitted 0–10 s support."""
+    from pathlib import Path
+    case_dir = Path(case_dir)
+    noise = f'noise_{args.NOISE_LEVEL}'
+    mode = getattr(args, 'DISCUSSION_NOISE_MODE', 'calibrated')
+    end = float(getattr(args, 'DISCUSSION_END_TIME', 20.0))
+    tag = f'{int(args.DISCUSSION_TRAJECTORIES)}_t{end:g}_{mode}_seed{args.SEED}'
+    cache_dir = case_dir/noise/'feedback'/'figure_cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir/f'gaussian_{tag}.npz'
+    need_ho = bool(getattr(args, 'DISCUSSION_PRECOMPUTE_HIGH_ORDER_MOMENTS', False))
+
+    def grouped(files):
+        out = {}
+        for key, value in files.items():
+            group, field = key.split('__', 1)
+            out.setdefault(group, {})[field] = value
+        return out
+
+    def usable(groups):
+        return (f'ols_{mode}' in groups and f'feedback_{mode}' in groups
+                and (not need_ho or all(f'high{order}' in groups[f'ols_{mode}'] for order in (4, 5, 6, 7))))
+
+    if path.is_file():
+        with np.load(path, allow_pickle=False) as bundle:
+            groups = grouped({key: bundle[key] for key in bundle.files})
+        if usable(groups):
+            print(f'[INFO] Reusing Gaussian baseline: {path}', flush=True)
+            return groups[f'ols_{mode}'], groups[f'feedback_{mode}']
+    fit_path = case_dir/noise/'feedback'/'OLS'/'regression_gaussians.npz'
+    if fit_path.is_file():
+        with np.load(fit_path, allow_pickle=False) as bundle:
+            fitted = {key: bundle[key] for key in bundle.files}
+    else:
+        dataset = case_dir/noise/f'simulation_results_{noise}.npz'
+        with np.load(dataset, allow_pickle=False) as bundle:
+            data = bundle['dataset']
+        fitted = fit_quadratic_gaussian_baseline(data)
+    packs = quadratic_gaussian_rollouts(args, fitted)
+    flat = {}
+    for group, fields in packs.items():
+        for field, value in fields.items():
+            if field == 'high_order':
+                for order, array in value.items():
+                    flat[f'{group}__high{order}'] = array
+            elif isinstance(value, np.ndarray):
+                flat[f'{group}__{field}'] = value
+    np.savez_compressed(path, **flat)
+    print(f'[INFO] Saved Gaussian baseline: {path}', flush=True)
+    groups = grouped(flat)
+    return groups[f'ols_{mode}'], groups[f'feedback_{mode}']
+
+
 def discussion_choice5_rollout(args, device, plot_composite=True):
     """Discussion choice 5: MC rollout (independent t≤20, dependent t≤10) and optional composite PDF."""
     import config
@@ -922,11 +1170,27 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     from .FEX import FEX_model_learned
     from .FEX_with_force import FEX_with_force_model_learned
     from .ODEParser import FN_Net, simple_step_update, FN_multi_update
+    from pathlib import Path
+    from functools import partial
+    # Historical local *_tfdm names below denote the direct-residual SRAN backend.
+    # Public output keys and method-specific drifts use the corrected method names.
+    feedback = bool(getattr(args, 'DISCUSSION_FEEDBACK', None))
+    feedback_methods = set(getattr(args, 'DISCUSSION_FEEDBACK_METHODS', ('SRAN', 'TFDM', 'VAE')))
+    quiet = bool(getattr(args, 'DISCUSSION_QUIET', False))
+    run_dependent = not feedback
+    calibrate_noise = getattr(args, 'DISCUSSION_NOISE_MODE', 'calibrated') == 'calibrated'
+    from . import FEX as fex_module
+    from . import FEX_with_force as fex_force_module
+    fex_module.ANNOUNCE_EXPRESSIONS = not quiet
+    fex_force_module.ANNOUNCE_EXPRESSIONS = not quiet
 
-    print("=" * 60)
-    print("[INFO] Choice 5 rollout: generate test samples (skip training) and optional composite plot")
-    print("[INFO] Independent: t=0..20 (from independent run). Dependent: t=0..10 (dependent run only).")
-    print("=" * 60)
+    if not quiet:
+        print("=" * 60)
+        print("[INFO] Choice 5 rollout: generate test samples (skip training) and optional composite plot")
+        print(f"[INFO] Independent horizon: t=0..{getattr(args, 'DISCUSSION_END_TIME', 20.0):g}; noise mode: {getattr(args, 'DISCUSSION_NOISE_MODE', 'calibrated')}")
+        print("[INFO] Printed state means are the feedback Stage-II models." if feedback
+              else "[INFO] Printed state means are the original Stage-II models.")
+        print("=" * 60)
 
     m0,var0 = MC_triad_initial_value()
     params = params_init(args.params_name)
@@ -935,21 +1199,24 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         FEX_model_check = FEX_model_learned
     elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
         FEX_model_check = FEX_with_force_model_learned
+    method_drifts = dict.fromkeys(('TFDM', 'SRAN', 'VAE'), FEX_model_check)
+    method_roots = {}
+    if (not feedback) and getattr(args, 'DISCUSSION_RESULTS_ROOT', None):
+        expression = (Path(args.DISCUSSION_RESULTS_ROOT)/args.params_name /
+                      f'noise_{args.NOISE_LEVEL}'/'deter1000/final_expressions.txt')
+        FEX_model_check = partial(FEX_model_check, expression_file=expression)
+        method_drifts = dict.fromkeys(method_drifts, FEX_model_check)
     L = params['L']
     G = params['G']
     B = params['B']
     
-    TIME_AMOUNT = 20
+    TIME_AMOUNT = float(getattr(args, 'DISCUSSION_END_TIME', 20.0))
+    if not np.isfinite(TIME_AMOUNT) or TIME_AMOUNT <= 0 or not np.isclose(TIME_AMOUNT / .01, round(TIME_AMOUNT / .01)):
+        raise ValueError('Discussion end time must be a positive multiple of 0.01')
     dt = 0.01
     # Allow discussion plots to override the Monte Carlo path count without
     # changing which saved second-stage model folders are loaded from disk.
-    NPATH = int(
-        getattr(
-            args,
-            "DISCUSSION_TRAJECTORIES",
-            getattr(args, "RESIDUAL_SAMPLES", 10000),
-        )
-    )
+    NPATH = int(getattr(args, 'DISCUSSION_TRAJECTORIES', None) or args.RESIDUAL_SAMPLES)
     store_trajectories = bool(
         getattr(args, "DISCUSSION_STORE_TRAJECTORIES", True) or plot_composite
     )
@@ -1117,7 +1384,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     # Independent/Dependent setup (shared loop over t=0..TIME_AMOUNT)
     # -----------------------------
     Nt_ind = int(TIME_AMOUNT / dt)
-    TIME_DEP_AMOUNT = 10.0
+    TIME_DEP_AMOUNT = min(10.0, TIME_AMOUNT)
     Nt_dep = int(TIME_DEP_AMOUNT / dt)
 
     # Make explicit independent aliases (the rest of the existing code uses
@@ -1189,6 +1456,10 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         model_PATH = os.path.join(config.DIR_TRIAD, "Results", args.params_name)
         dep_root = model_PATH
 
+    if getattr(args, 'DISCUSSION_RESULTS_ROOT', None):
+        model_PATH = os.path.join(args.DISCUSSION_RESULTS_ROOT, args.params_name)
+        dep_root = model_PATH
+
     # Allow discussion scripts to override which RESIDUAL_SAMPLES value is
     # used for locating trained checkpoints on disk (folders are named
     # second_stage_<N>_*). This keeps the Monte Carlo path count
@@ -1201,6 +1472,18 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         )
     )
     noise_str = f"noise_{args.NOISE_LEVEL}"
+    if feedback:
+        if getattr(args, 'DISCUSSION_FEEDBACK_ROOT', None):
+            method_roots = {method: Path(args.DISCUSSION_FEEDBACK_ROOT)/args.params_name/method
+                            for method in method_drifts}
+        else:
+            method_roots = {method: Path(model_PATH)/noise_str/'feedback'/method
+                            for method in method_drifts}
+        for method, root in method_roots.items():
+            expression = root/noise_str/'deter1000/final_expressions.txt'
+            if not expression.is_file():
+                raise FileNotFoundError(f'{method} feedback expression missing: {expression}')
+            method_drifts[method] = partial(FEX_model_check, expression_file=expression)
     save_dir = os.path.join(
         model_PATH, noise_str, f"second_stage_{residual_samples}_constant"
     )
@@ -1219,7 +1502,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     )
     if not os.path.exists(save_dir_ensemble_dep) and os.path.exists(alt_ensemble):
         save_dir_ensemble_dep = alt_ensemble
-    if not os.path.exists(save_dir_single_dep):
+    if run_dependent and not os.path.exists(save_dir_single_dep):
         print(f"[WARNING] Dependent model folder not found: {save_dir_single_dep}")
         print("          Dependent prediction will fall back to simple Gaussian noise.")
 
@@ -1229,13 +1512,28 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     nn_path = os.path.join(save_dir, "Neural_Network.pth")
     vae_path = os.path.join(save_dir, "ResidualVAE.pth")
     residual_nn_path = os.path.join(save_dir, "Residual_Network.pth")
+    if feedback:
+        def feedback_asset(method, kind, filename):
+            if method not in feedback_methods:
+                return ''  # Explicit partial preview: this method is omitted from the figure.
+            path = method_roots[method]/noise_str/f'second_stage_{residual_samples}_{kind}'/filename
+            if not path.is_file():
+                raise FileNotFoundError(f'{method} retrained asset missing: {path}; run feedback training first')
+            return str(path)
+        nn_path = feedback_asset('TFDM', 'constant', 'Neural_Network.pth')
+        dataname = feedback_asset('TFDM', 'independent', 'data_inference.pt')
+        residual_nn_path = feedback_asset('SRAN', 'constant', 'Residual_Network.pth')
+        residual_stats_path = feedback_asset('SRAN', 'independent', 'data_inference_residual.pt')
+        vae_path = feedback_asset('VAE', 'constant', 'ResidualVAE.pth')
+        vae_stats_path = feedback_asset('VAE', 'independent', 'data_inference_vae.pt')
 
     has_nn_legacy = os.path.exists(nn_path) and os.path.exists(dataname)
     Neural_Network = None
     ZT_mean_nn = ZT_std_nn = ODE_mean = ODE_std = None
     diff_scale_nn = args.DIFF_SCALE
     if has_nn_legacy:
-        print(f"[INFO] Loading Neural_Network (FEX+NN) from: {nn_path}")
+        if not quiet:
+            print(f"[INFO] Loading Neural_Network ({'Feedback-' if feedback else ''}FEX-TFDM) from: {nn_path}")
         data_inference = torch.load(dataname, map_location=device)
         ZT_mean_nn = data_inference["ZT_mean"].to(device)
         ZT_std_nn = data_inference["ZT_std"].to(device)
@@ -1248,14 +1546,15 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         Neural_Network.load_state_dict(torch.load(nn_path, map_location=device))
         Neural_Network.eval()
     else:
-        print("[INFO] Legacy Neural_Network.pth + data_inference.pt not found (FEX+NN disabled).")
+        print("[INFO] Legacy Neural_Network.pth + data_inference.pt not found (FEX+TFDM disabled).")
 
     has_residual_nn = os.path.exists(residual_nn_path) and os.path.exists(residual_stats_path)
     Residual_Network = None
     U_mean_res = U_std_res = RES_mean_res = RES_std_res = None
     diff_scale_res = 1.0
     if has_residual_nn:
-        print(f"[INFO] Loading Residual_Network (FEX+TFDM) from: {residual_nn_path}")
+        if not quiet:
+            print(f"[INFO] Loading Residual_Network ({'Feedback-' if feedback else ''}FEX-SRAN) from: {residual_nn_path}")
         residual_stats = torch.load(residual_stats_path, map_location=device)
         U_mean_res = residual_stats["U_mean"].to(device)
         U_std_res = residual_stats["U_std"].to(device)
@@ -1268,7 +1567,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         Residual_Network.load_state_dict(torch.load(residual_nn_path, map_location=device))
         Residual_Network.eval()
     else:
-        print("[INFO] Residual_Network.pth not found (FEX+TFDM will use Gaussian fallback).")
+        print("[INFO] Residual_Network.pth not found (FEX+SRAN will use Gaussian fallback).")
 
     has_vae = os.path.exists(vae_path) and os.path.exists(vae_stats_path)
     Residual_VAE = None
@@ -1277,7 +1576,8 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     vae_format = 1
     vae_latent_dim = 8
     if has_vae:
-        print(f"[INFO] Loading ResidualVAE (FEX+VAE) from: {vae_path}")
+        if not quiet:
+            print(f"[INFO] Loading ResidualVAE ({'Feedback-' if feedback else ''}FEX-VAE) from: {vae_path}")
         vae_stats = torch.load(vae_stats_path, map_location=device)
         vae_format = int(vae_stats.get("vae_format", 1))
         vae_latent_dim = int(vae_stats.get("latent_dim", 8))
@@ -1299,7 +1599,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     if not has_nn and not has_vae:
         print(
             "[WARNING] No second-stage checkpoints for this regime; "
-            "independent FEX+NN / FEX+TFDM / FEX+VAE all use matched Gaussian noise. "
+            "independent FEX+TFDM / FEX+SRAN / FEX+VAE all use matched Gaussian noise. "
             f"Expected under:\n  {save_dir}\n  {independent_save_dir}\n"
             "Train 2stage_stochastic_time_independent.py for this params_name + noise "
             "when you want learned stochastic corrections."
@@ -1331,7 +1631,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         Winc_f32 = Winc.astype(np.float32)
         
         # Dependent (time-dependent) ground truth update for t <= 10
-        if idx <= Nt_dep:
+        if run_dependent and idx <= Nt_dep:
             k1_dep = (
                 (L @ current_state_dependent.T).T
                 - current_state_dependent @ G
@@ -1384,7 +1684,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     
         current_state = next_state
 
-        def det_update_from_state(state_np):
+        def det_update_from_state(state_np, drift):
             state_tensor = torch.tensor(state_np, dtype=torch.float32).to(device)
             if args.params_name in [
                 "periodic_cascade",
@@ -1399,7 +1699,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                     device=device,
                 )
                 state_with_time = torch.cat([state_tensor, time_column], dim=1)
-                k1_det = FEX_model_check(
+                k1_det = drift(
                     state_with_time,
                     model_name=args.Model,
                     params_name=args.params_name,
@@ -1408,7 +1708,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                 ) * dt
                 u1_det = state_tensor + k1_det
                 u1_with_time = torch.cat([u1_det, time_column], dim=1)
-                k2_det = FEX_model_check(
+                k2_det = drift(
                     u1_with_time,
                     model_name=args.Model,
                     params_name=args.params_name,
@@ -1416,7 +1716,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                     device=device,
                 ) * dt
             else:
-                k1_det = FEX_model_check(
+                k1_det = drift(
                     state_tensor,
                     model_name=args.Model,
                     params_name=args.params_name,
@@ -1424,7 +1724,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                     device=device,
                 ) * dt
                 u1_det = state_tensor + k1_det
-                k2_det = FEX_model_check(
+                k2_det = drift(
                     u1_det,
                     model_name=args.Model,
                     params_name=args.params_name,
@@ -1433,9 +1733,9 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                 ) * dt
             return ((k1_det + k2_det) / 2).cpu().detach().numpy()
 
-        det_update_nn = det_update_from_state(current_pred_state_nn)
-        det_update_tfdm = det_update_from_state(current_pred_state_tfdm)
-        det_update_vae = det_update_from_state(current_pred_state_vae)
+        det_update_nn = det_update_from_state(current_pred_state_nn, method_drifts['TFDM'])
+        det_update_tfdm = det_update_from_state(current_pred_state_tfdm, method_drifts['SRAN'])
+        det_update_vae = det_update_from_state(current_pred_state_vae, method_drifts['VAE'])
 
         Npath = current_pred_state_nn.shape[0]
         Winc_tensor = torch.tensor(Winc_f32, dtype=torch.float32).to(device)
@@ -1465,6 +1765,9 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                 stoch_update_vae = (pred_vae / diff_scale_vae).cpu().detach().numpy()
 
         simple_noise = np.sqrt(dt) * args.NOISE_LEVEL * (Winc_f32 @ SS)
+        if feedback and any(v is not None and not np.isfinite(v).all()
+                            for v in (stoch_update_nn, stoch_update_tfdm, stoch_update_vae)):
+            raise FloatingPointError('Nonfinite learned increments; feedback comparisons do not substitute truth noise')
         if stoch_update_nn is not None and not np.isfinite(stoch_update_nn).all():
             stoch_update_nn = simple_noise.copy()
         if stoch_update_tfdm is not None and not np.isfinite(stoch_update_tfdm).all():
@@ -1475,24 +1778,24 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         std_simple = np.std(simple_noise, axis=0)
         std_simple = np.maximum(std_simple, 1e-12)
         mean_simple = np.mean(simple_noise, axis=0)
-        if stoch_update_nn is not None:
+        if calibrate_noise and stoch_update_nn is not None:
             std_n = np.std(stoch_update_nn, axis=0)
             mean_n = np.mean(stoch_update_nn, axis=0)
             scale_n = np.where(std_n > 1e-12, std_simple / std_n, 1.0)
             stoch_update_nn = (stoch_update_nn - mean_n) * scale_n + mean_simple
-        if stoch_update_tfdm is not None:
+        if calibrate_noise and stoch_update_tfdm is not None:
             std_t = np.std(stoch_update_tfdm, axis=0)
             mean_t = np.mean(stoch_update_tfdm, axis=0)
             scale_t = np.where(std_t > 1e-12, std_simple / std_t, 1.0)
             stoch_update_tfdm = (stoch_update_tfdm - mean_t) * scale_t + mean_simple
-        if stoch_update_vae is not None:
+        if calibrate_noise and stoch_update_vae is not None:
             std_v = np.std(stoch_update_vae, axis=0)
             mean_v = np.mean(stoch_update_vae, axis=0)
             scale_v = np.where(std_v > 1e-12, std_simple / std_v, 1.0)
             stoch_update_vae = (stoch_update_vae - mean_v) * scale_v + mean_simple
 
         # Dependent (time-dependent) stochastic update for t <= 10
-        if idx <= Nt_dep:
+        if run_dependent and idx <= Nt_dep:
             stoch_update_dependent = None
             # Recompute SS_dep_step for consistent SS scaling in prediction.
             SS_dep_step = params['SS'] + tmS_dep[idx - 1] ** 2 * (params['SSt'] - params['SS'])
@@ -1624,25 +1927,6 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                 mean_state_pred_dependent[2, idx] ** 2 + cov_state_pred_dependent[2, 2, idx]
             )
     
-        if idx % 50 == 0:
-            t_now = idx * dt
-            print(f"\nStep {idx} (t={t_now:.2f}): independent stochastic increments (matched to simple noise)")
-            print("=" * 50)
-            if stoch_update_tfdm is not None:
-                print(f"FEX+TFDM — mean {np.mean(stoch_update_tfdm, axis=0)}  std {np.std(stoch_update_tfdm, axis=0)}")
-            else:
-                print("FEX+TFDM — not available")
-            if stoch_update_nn is not None:
-                print(f"FEX+NN   — mean {np.mean(stoch_update_nn, axis=0)}  std {np.std(stoch_update_nn, axis=0)}")
-            else:
-                print("FEX+NN   — not available")
-            if stoch_update_vae is not None:
-                print(f"FEX+VAE  — mean {np.mean(stoch_update_vae, axis=0)}  std {np.std(stoch_update_vae, axis=0)}")
-            else:
-                print("FEX+VAE  — not available")
-            print(f"Simple noise — mean {mean_simple}  std {std_simple}")
-            print("=" * 50)
-
         next_pred_nn = (
             current_pred_state_nn + det_update_nn + stoch_update_nn
             if stoch_update_nn is not None
@@ -1661,7 +1945,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
             else current_pred_state_vae + det_update_vae + simple_noise
         )
 
-        # Independent curves in plots: orange = FEX-TFDM; u_pred_single holds SRAN ensemble for debugging.
+        # Independent curves in plots: orange = FEX-SRAN; u_pred_single holds TFDM ensemble for debugging.
         if store_trajectories:
             u_pred_all[:, :, idx] = next_pred_tfdm
             u_pred_single[:, :, idx] = next_pred_nn
@@ -1678,6 +1962,26 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         mean_state_vae[:, idx] = np.mean(next_pred_vae, axis=0)
         cov_state_vae[:, :, idx] = np.cov(next_pred_vae, rowvar=False)
         moment3_state_vae[:, :, :, idx], _ = compute_third_order_moments(next_pred_vae)
+
+        if idx % 50 == 0 and not quiet:
+            t_now = idx * dt
+            model_tag = "Feedback-" if feedback else ""
+            print(f"\nStep {idx} (t={t_now:.2f}): {model_tag}FEX state mean; truth calibration={calibrate_noise}")
+            print("=" * 50)
+            if stoch_update_tfdm is not None:
+                print(f"{model_tag}FEX-SRAN — mean {mean_state_tfdm[:, idx]}  cov_diag {np.diag(cov_state_tfdm[:, :, idx])}")
+            else:
+                print(f"{model_tag}FEX-SRAN — not available")
+            if stoch_update_nn is not None:
+                print(f"{model_tag}FEX-TFDM — mean {mean_state_nn[:, idx]}  cov_diag {np.diag(cov_state_nn[:, :, idx])}")
+            else:
+                print(f"{model_tag}FEX-TFDM — not available")
+            if stoch_update_vae is not None:
+                print(f"{model_tag}FEX-VAE — mean {mean_state_vae[:, idx]}  cov_diag {np.diag(cov_state_vae[:, :, idx])}")
+            else:
+                print(f"{model_tag}FEX-VAE — not available")
+            print(f"Ground truth — mean {mean_state_record[:, idx]}  cov_diag {np.diag(cov_state_record[:, :, idx])}")
+            print("=" * 50)
 
         if ho_gt is not None:
             for _ord, _inds in (
@@ -1697,9 +2001,9 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
                     next_pred_vae, _inds
                 )
 
-        mean_state_pred[:, idx] = mean_state_tfdm[:, idx]
-        cov_state_pred[:, :, idx] = cov_state_tfdm[:, :, idx]
-        moment3_state_pred[:, :, :, idx] = moment3_state_tfdm[:, :, :, idx]
+        mean_state_pred[:, idx] = mean_state_nn[:, idx]
+        cov_state_pred[:, :, idx] = cov_state_nn[:, :, idx]
+        moment3_state_pred[:, :, :, idx] = moment3_state_nn[:, :, :, idx]
 
         mean_state_single[:, idx] = mean_state_nn[:, idx]
         cov_state_single[:, :, idx] = cov_state_nn[:, :, idx]
@@ -1709,10 +2013,10 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         Energy_MC_pred[2, idx] = 0.5 * (mean_state_pred[1, idx] ** 2 + cov_state_pred[1, 1, idx])
         Energy_MC_pred[3, idx] = 0.5 * (mean_state_pred[2, idx] ** 2 + cov_state_pred[2, 2, idx])
 
-        Energy_MC_sran[0, idx] = 0.5 * np.sum(mean_state_nn[:, idx] ** 2) + 0.5 * np.trace(cov_state_nn[:, :, idx])
-        Energy_MC_sran[1, idx] = 0.5 * (mean_state_nn[0, idx] ** 2 + cov_state_nn[0, 0, idx])
-        Energy_MC_sran[2, idx] = 0.5 * (mean_state_nn[1, idx] ** 2 + cov_state_nn[1, 1, idx])
-        Energy_MC_sran[3, idx] = 0.5 * (mean_state_nn[2, idx] ** 2 + cov_state_nn[2, 2, idx])
+        Energy_MC_sran[0, idx] = 0.5 * np.sum(mean_state_tfdm[:, idx] ** 2) + 0.5 * np.trace(cov_state_tfdm[:, :, idx])
+        Energy_MC_sran[1, idx] = 0.5 * (mean_state_tfdm[0, idx] ** 2 + cov_state_tfdm[0, 0, idx])
+        Energy_MC_sran[2, idx] = 0.5 * (mean_state_tfdm[1, idx] ** 2 + cov_state_tfdm[1, 1, idx])
+        Energy_MC_sran[3, idx] = 0.5 * (mean_state_tfdm[2, idx] ** 2 + cov_state_tfdm[2, 2, idx])
 
         Energy_MC_vae[0, idx] = 0.5 * np.sum(mean_state_vae[:, idx] ** 2) + 0.5 * np.trace(cov_state_vae[:, :, idx])
         Energy_MC_vae[1, idx] = 0.5 * (mean_state_vae[0, idx] ** 2 + cov_state_vae[0, 0, idx])
@@ -1724,27 +2028,33 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         current_pred_state_vae = next_pred_vae
 
     idx_t20 = int(round(TIME_AMOUNT / dt))
-    print("\n" + "=" * 60)
-    print(
-        f"[INFO] t = {TIME_AMOUNT} (time index {idx_t20}): mean, var(u_i), "
-        "third moments — GT, FEX-SRAN, FEX-TFDM, FEX-VAE"
-    )
-    print("=" * 60)
+    model_tag = "Feedback-" if feedback else ""
+    if not quiet:
+        print("\n" + "=" * 60)
+        print(
+            f"[INFO] t = {TIME_AMOUNT} (time index {idx_t20}): mean, var(u_i), "
+            f"third moments — GT, {model_tag}FEX-TFDM, {model_tag}FEX-SRAN, {model_tag}FEX-VAE"
+        )
+        print("=" * 60)
     _snap = [
         ("Ground truth", mean_state_record, cov_state_record, moment3_state_record),
-        ("FEX-SRAN", mean_state_nn, cov_state_nn, moment3_state_nn),
-        ("FEX-TFDM", mean_state_tfdm, cov_state_tfdm, moment3_state_tfdm),
-        ("FEX-VAE", mean_state_vae, cov_state_vae, moment3_state_vae),
+        (f"{model_tag}FEX-TFDM", mean_state_nn, cov_state_nn, moment3_state_nn),
+        (f"{model_tag}FEX-SRAN", mean_state_tfdm, cov_state_tfdm, moment3_state_tfdm),
+        (f"{model_tag}FEX-VAE", mean_state_vae, cov_state_vae, moment3_state_vae),
     ]
-    for label, ms, cs, m3 in _snap:
-        md = ms[:, idx_t20]
-        vd = np.diag(cs[:, :, idx_t20])
-        print(
-            f"  {label}: mean={md}  cov_diag={vd}  "
-            f"M123={m3[0, 1, 2, idx_t20]:.6g}  M122={m3[0, 1, 1, idx_t20]:.6g}  "
-            f"M133={m3[0, 2, 2, idx_t20]:.6g}  M223={m3[1, 1, 2, idx_t20]:.6g}"
-        )
-    print("=" * 60)
+    if not quiet:
+        for label, ms, cs, m3 in _snap:
+            method = label.removeprefix('Feedback-').removeprefix('FEX-')
+            if feedback and label != 'Ground truth' and method not in feedback_methods:
+                continue
+            md = ms[:, idx_t20]
+            vd = np.diag(cs[:, :, idx_t20])
+            print(
+                f"  {label}: mean={md}  cov_diag={vd}  "
+                f"M123={m3[0, 1, 2, idx_t20]:.6g}  M122={m3[0, 1, 1, idx_t20]:.6g}  "
+                f"M133={m3[0, 2, 2, idx_t20]:.6g}  M223={m3[1, 1, 2, idx_t20]:.6g}"
+            )
+        print("=" * 60)
 
     np.random.seed(0)
     Time_record = np.arange(int(TIME_AMOUNT/dt)+1) * dt
@@ -1762,7 +2072,7 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         plot_discussion_choice3_composite(
             save_path=save_path_composite,
             u_all=u_all,
-            u_pred_all=u_pred_all,
+            u_pred_all=u_pred_single,
             u_pred_dependent=u_pred_dependent,
             dt=dt,
             Time_record=Time_record,
@@ -1782,24 +2092,26 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
             font_size=20,
         )
     out = {
+        "feedback": feedback,
+        "feedback_methods": sorted(feedback_methods) if feedback else None,
         "Time_ind": Time_record,
         "Time_dep": Time_dep,
         "dt": dt,
         "params": params,
         "mean_gt": mean_state_record,
-        "mean_pred_tfdm": mean_state_tfdm,
-        "mean_pred_sran": mean_state_nn,
+        "mean_pred_sran": mean_state_tfdm,
+        "mean_pred_tfdm": mean_state_nn,
         "mean_pred_vae": mean_state_vae,
         "cov_gt": cov_state_record,
         "moment3_gt": moment3_state_record,
-        # Discussion 4 grid: TFDM (Residual NN), SRAN (legacy z→residual NN), VAE
-        "cov_pred_tfdm": cov_state_tfdm,
-        "moment3_pred_tfdm": moment3_state_tfdm,
-        "cov_pred_sran": cov_state_nn,
-        "moment3_pred_sran": moment3_state_nn,
+        # Discussion 4 grid: SRAN (Residual NN), TFDM (legacy z→residual NN), VAE
+        "cov_pred_sran": cov_state_tfdm,
+        "moment3_pred_sran": moment3_state_tfdm,
+        "cov_pred_tfdm": cov_state_nn,
+        "moment3_pred_tfdm": moment3_state_nn,
         "cov_pred_vae": cov_state_vae,
         "moment3_pred_vae": moment3_state_vae,
-        # Aliases: independent orange curve in older plots = TFDM track
+        # Time-independent aliases use the TFDM ODE backend.
         "cov_pred_ind": cov_state_pred,
         "moment3_pred_ind": moment3_state_pred,
         "cov_pred_dep": cov_state_pred_dependent,
@@ -1813,19 +2125,24 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     if ho_gt is not None:
         out["high_order_moment_series"] = {
             "gt": ho_gt,
-            "tfdm": ho_tfdm,
-            "sran": ho_sran,
+            "sran": ho_tfdm,
+            "tfdm": ho_sran,
             "vae": ho_vae,
         }
     if store_trajectories:
         out.update(
             {
                 "u_all_gt": u_all,
-                "u_pred_tfdm": u_pred_all,
-                "u_pred_sran": u_pred_single,
+                "u_pred_sran": u_pred_all,
+                "u_pred_tfdm": u_pred_single,
                 "u_pred_vae": u_pred_vae,
             }
         )
+    if feedback:
+        for method in {'SRAN', 'TFDM', 'VAE'} - feedback_methods:
+            for key in list(out):
+                if key.endswith('_' + method.lower()):
+                    del out[key]
     return out
 
 

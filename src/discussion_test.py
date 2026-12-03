@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import torch
+from pathlib import Path
+import hashlib
 from config import DIR_EXAMPLE, create_main_parser
 from utils.plot import (
     plot_cross_term_vs_noise,
@@ -23,6 +25,7 @@ from utils.plot import (
     plot_triad_3d_time_grid_matplotlib_cloud_3x3_times,
     run_discussion_choice5_offdiagonal_cov_grid,
     run_discussion_cov_moments_grid,
+    plot_discussion_cov_moments_grid,
     run_discussion_choice5_high_order_moments_grid,
 )
 from utils.helper import (
@@ -36,6 +39,358 @@ DIR_TRIAD = "Example/MC_triad"
 
 parser = create_main_parser()
 args = parser.parse_args()
+
+
+def discussion4_feedback(args, baseline_root, device):
+    """One method-specific feedback correction, then the existing Stage-II trainer.
+
+    Without ``DISCUSSION_FEEDBACK_ROOT``, each rerun is saved inside that case:
+    ``<case>/noise_<level>/feedback/<method>/``.
+    """
+    root = (Path(args.DISCUSSION_FEEDBACK_ROOT).expanduser().resolve()
+            if args.DISCUSSION_FEEDBACK_ROOT else None)
+    source = Path(__file__).resolve().parent
+    regimes = ('equipart', 'cascade', 'dual_cascade', 'periodic_cascade',
+               'random_cascade_deterministic')
+    regimes = args.DISCUSSION_REGIMES or regimes
+    methods = {'SRAN': ('3', 'Residual_Network.pth', 'data_inference_residual.pt'),
+               'VAE': ('2', 'ResidualVAE.pth', 'data_inference_vae.pt'),
+               'TFDM': ('1', 'Neural_Network.pth', 'data_inference.pt')}
+    methods = {key: value for key, value in methods.items() if key in args.DISCUSSION_FEEDBACK_METHODS}
+    noise = f'noise_{args.NOISE_LEVEL}'
+    count = args.DISCUSSION_CHECKPOINT_SAMPLES
+    jobs = []
+    # Check every input before starting any expensive work.
+    for regime in regimes:
+        baseline = Path(baseline_root)/regime
+        data = baseline/noise/f'simulation_results_{noise}.npz'
+        expression = baseline/noise/'deter1000/final_expressions.txt'
+        if regime == 'periodic_cascade' and args.DISCUSSION_PERIODIC_EXPRESSION:
+            expression = Path(args.DISCUSSION_PERIODIC_EXPRESSION).expanduser().resolve()
+        for method, (choice, model_file, stats_file) in methods.items():
+            model_dir = baseline/noise/f'second_stage_{count}_constant'
+            for path in (expression, data, model_dir/model_file,
+                         baseline/noise/f'second_stage_{count}_independent'/stats_file):
+                if not path.is_file():
+                    raise FileNotFoundError(f'{regime}/{method}: required baseline input missing: {path}')
+            target = (root/regime/method) if root else (baseline/noise/'feedback'/method)
+            if target == baseline or target == baseline/noise or baseline == target:
+                raise ValueError('Feedback output must be separate from the original Stage-II checkpoints')
+            jobs.append((regime, method, choice, baseline, data, expression,
+                         model_dir, model_file, stats_file, target))
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def run(command):
+        import shlex
+        print('[RUN] ' + shlex.join(command), flush=True)
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, bufsize=1) as process:
+            try:
+                for line in process.stdout:
+                    print(line, end='', flush=True)
+                if process.wait():
+                    raise subprocess.CalledProcessError(process.returncode, command)
+            except BaseException:
+                process.terminate()
+                process.wait()
+                raise
+
+    pending = []
+    for regime, method, choice, baseline, data, expression, model_dir, model_file, stats_file, target in jobs:
+        corrected = target/noise/'deter1000/final_expressions.txt'
+        outputs = [target/noise/f'second_stage_{count}_constant'/model_file,
+                   target/noise/f'second_stage_{count}_independent'/stats_file]
+        checkpoint = target/'stage2_complete.pt'
+        progress_file = target/noise/f'second_stage_{count}_independent'/'ode_progress.txt'
+        if checkpoint.is_file() and corrected.is_file() and all(p.is_file() for p in outputs):
+            pass  # Completed case: reuse below without rewriting the feedback directory.
+        elif progress_file.is_file() and not all(p.is_file() for p in outputs):
+            print(f'[INFO] {regime}/{method} is already training; not starting a second solver.', flush=True)
+            pending.append(f'{regime}/{method}')
+            continue
+        elif args.DISCUSSION_FEEDBACK != 'plot':
+            run([sys.executable, '-u', str(source/'feedback.py'), '--case', regime,
+                 '--case-dir', str(baseline), '--noise-level', str(args.NOISE_LEVEL),
+                 '--model', method, '--model-dir', str(model_dir),
+                 '--dataset', str(data), '--expression-file', str(expression),
+                 '--seed', str(args.SEED), '--diff-scale', str(args.DIFF_SCALE),
+                 '--sample-count', '100000', '--h', '0.01',
+                 '--out', str(target), '--prepare-stage2', '--resume'])
+        if args.DISCUSSION_FEEDBACK == 'prepare':
+            continue
+        corrected = target/noise/'deter1000/final_expressions.txt'
+        outputs = [target/noise/f'second_stage_{count}_constant'/model_file,
+                   target/noise/f'second_stage_{count}_independent'/stats_file]
+        checkpoint = target/'stage2_complete.pt'
+        if not corrected.is_file():
+            raise FileNotFoundError(f'Run feedback preparation first: {corrected}')
+        stat = data.stat()
+        signature = dict(case=regime, method=method, seed=args.SEED, noise=args.NOISE_LEVEL,
+                         diff_scale=args.DIFF_SCALE, checkpoint_samples=count,
+                         expression_sha256=digest(corrected),
+                         dataset=dict(path=str(data.resolve()), size=stat.st_size, mtime_ns=stat.st_mtime_ns),
+                         source={name: digest(source/name) for name in
+                                 ('2stage_stochastic_time_independent.py', 'utils/helper.py', 'utils/ODEParser.py',
+                                  'utils/FEX.py', 'utils/FEX_with_force.py')})
+        saved = config.load_record_checkpoint(checkpoint)
+        identity = ('case', 'method', 'seed', 'noise', 'diff_scale', 'checkpoint_samples', 'expression_sha256', 'dataset')
+        saved_signature = (saved or {}).get('signature', {})
+        outputs_match = (saved is not None and all(p.is_file() for p in outputs)
+                         and saved.get('outputs') == {p.name: digest(p) for p in outputs}
+                         and all(saved_signature.get(key) == signature[key] for key in identity))
+        progress_file = target/noise/f'second_stage_{count}_independent'/'ode_progress.txt'
+        if outputs_match:
+            if saved.get('signature') != signature:
+                saved['signature'] = signature
+                config.save_record_checkpoint(checkpoint, saved)
+                config.write_record(target/'stage2_complete.txt', saved)
+            print(f'[INFO] Reusing verified completed training: {regime}/{method}', flush=True)
+            continue
+        if progress_file.is_file() and not all(p.is_file() for p in outputs):
+            print(f'[INFO] {regime}/{method} is already training ({progress_file.parent.name}); not starting a second solver.', flush=True)
+            pending.append(f'{regime}/{method}')
+            continue
+        if not corrected.is_file():
+            raise FileNotFoundError(f'Run feedback preparation first: {corrected}')
+        if args.DISCUSSION_FEEDBACK == 'plot':
+            raise RuntimeError(f'{regime}/{method}: fresh training not complete or inputs changed; run train first')
+        if saved is not None:
+            raise RuntimeError(f'{regime}/{method}: completed run changed; remove {checkpoint} before retraining')
+        run([sys.executable, '-u', str(source/'2stage_stochastic_time_independent.py'),
+             '--params_name', regime, '--CASE_DIR', str(target), '--DEVICE', str(device),
+             '--NOISE_LEVEL', str(args.NOISE_LEVEL), '--SEED', str(args.SEED),
+             '--DIFF_SCALE', str(args.DIFF_SCALE), '--RESIDUAL_SAMPLES', str(count),
+             '--STAGE2_CHOICE', choice])
+        if not all(p.is_file() for p in outputs):
+            raise RuntimeError(f'{regime}/{method}: trainer did not produce model and normalization files')
+        record = dict(signature=signature, outputs={p.name: digest(p) for p in outputs})
+        config.save_record_checkpoint(checkpoint, record)
+        config.write_record(target/'stage2_complete.txt', record)
+    return pending
+
+
+def run_case_feed_figures(args, baseline_root, device, regime, case_label):
+    """Save the one-row feedback comparison and the origin/feedback figure in the case folder."""
+    import copy
+    from utils.helper import fit_quadratic_gaussian_baseline, quadratic_gaussian_rollouts
+    from utils.feedback_refit import write_expressions
+    from utils.plot import plot_one_row_feed_step_comparison
+    from Example.MC_triad.MC_triad import params_init  # Load before evaluation seeds are reset.
+    del params_init
+    noise = f'noise_{args.NOISE_LEVEL}'
+    case = Path(baseline_root)/regime
+    dataset = case/noise/f'simulation_results_{noise}.npz'
+    out = case/noise
+    ols_dir = out/'feedback'/'OLS'
+    ols_dir.mkdir(parents=True, exist_ok=True)
+    cache = out/'feedback'/'figure_cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    methods = list(dict.fromkeys(args.DISCUSSION_FEEDBACK_METHODS))
+    mode = args.DISCUSSION_NOISE_MODE
+    fit_path = ols_dir/'regression_gaussians.npz'
+    if fit_path.is_file():
+        with np.load(fit_path, allow_pickle=False) as bundle:
+            fitted = {key: bundle[key] for key in bundle.files}
+    else:
+        with np.load(dataset, allow_pickle=False) as bundle:
+            data = bundle['dataset']
+        fitted = fit_quadratic_gaussian_baseline(data)
+        del data
+        write_expressions(fitted['expressions'], ols_dir/'linear_regression_expressions.txt',
+                          header='Full quadratic ordinary least squares (no physical constraints):', digits=16)
+        write_expressions(fitted['feedback_expressions'], ols_dir/'linear_regression_feedback_expressions.txt', digits=16)
+        config.write_record(ols_dir/'regression_fit_record.txt', fitted['report'])
+        np.savez_compressed(fit_path, **{key: value for key, value in fitted.items() if isinstance(value, np.ndarray)})
+    tag = f'{args.DISCUSSION_TRAJECTORIES}_t{args.DISCUSSION_END_TIME:g}_{mode}_seed{args.SEED}'
+
+    def cached_rollout(label, feedback_flag):
+        path = cache/f'{label}_{tag}.npz'
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as bundle:
+                print(f'[INFO] Reusing {regime} {label} rollout: {path}', flush=True)
+                return {key: bundle[key] for key in bundle.files}
+        selected = copy.deepcopy(args)
+        selected.params_name = regime
+        selected.DISCUSSION_FEEDBACK = 'plot' if feedback_flag else None
+        selected.DISCUSSION_QUIET = not feedback_flag
+        selected.DISCUSSION_FEEDBACK_ROOT = None
+        selected.DISCUSSION_NOISE_MODE = mode
+        selected.DISCUSSION_RESULTS_ROOT = str(Path(baseline_root))
+        selected.LOG_SAVE_PATH = str(case)
+        np.random.seed(args.SEED)
+        torch.manual_seed(args.SEED)
+        print(f'[INFO] {regime} {label} rollout, {mode}, {args.DISCUSSION_TRAJECTORIES} paths', flush=True)
+        pack = discussion_choice5_rollout(selected, device, plot_composite=False)
+        arrays = {key: value for key, value in pack.items() if isinstance(value, np.ndarray)}
+        if not all(np.isfinite(value).all() for value in arrays.values()):
+            raise FloatingPointError(f'{regime}/{label}: nonfinite moments')
+        np.savez_compressed(path, **arrays)
+        return pack
+
+    feedback = cached_rollout('feedback', True)
+    origin = cached_rollout('origin', False)
+    gaussian_path = cache/f'gaussian_{tag}.npz'
+    if gaussian_path.is_file():
+        gaussian = {}
+        with np.load(gaussian_path, allow_pickle=False) as bundle:
+            for key in bundle.files:
+                group, field = key.split('__', 1)
+                gaussian.setdefault(group, {})[field] = bundle[key]
+    else:
+        selected = copy.deepcopy(args)
+        selected.params_name = regime
+        selected.DISCUSSION_NOISE_MODE = mode
+        gaussian = quadratic_gaussian_rollouts(selected, fitted)
+        np.savez_compressed(gaussian_path, **{f'{group}__{field}': value
+                            for group, pack in gaussian.items() for field, value in pack.items()
+                            if isinstance(value, np.ndarray)})
+    one_row_origin = out/'one_row_origin_stage2.pdf'
+    plot_one_row_feed_step_comparison(origin, gaussian, methods, mode, one_row_origin, case_label, stage='origin')
+    one_row = out/'one_row_feed_step_comparison.pdf'
+    plot_one_row_feed_step_comparison(feedback, gaussian, methods, mode, one_row, case_label, stage='feedback')
+    for stale in (out/'origin_feedback_comparison.pdf', out/'origin_feedback_comparison.png'):
+        if stale.is_file():
+            stale.unlink()
+    print(f'[SUCCESS] {case_label} figures saved in {out}', flush=True)
+
+
+def run_equipart_reviewer_comparison(args, baseline_root, device):
+    """Regression/Gaussian controls alongside original and feedback neural models."""
+    import copy
+    from utils.helper import fit_quadratic_gaussian_baseline, quadratic_gaussian_rollouts
+    from utils.feedback_refit import write_expressions
+    from utils.plot import plot_equipart_reviewer_comparison, plot_equipart_feedback_only
+    # Load the truth module before resetting evaluation random seeds.
+    from Example.MC_triad.MC_triad import params_init
+    if args.params_name != 'equipart' or (args.DISCUSSION_REGIMES and args.DISCUSSION_REGIMES != ['equipart']):
+        raise ValueError('The reviewer baseline currently supports equipartition only')
+    if not np.isfinite(args.DISCUSSION_END_TIME) or args.DISCUSSION_END_TIME <= 0 or not np.isclose(args.DISCUSSION_END_TIME/.01, round(args.DISCUSSION_END_TIME/.01)):
+        raise ValueError('Reviewer comparison must end at a positive time on the dt=0.01 grid')
+    root = Path(args.DISCUSSION_FEEDBACK_ROOT)
+    baseline = Path(baseline_root)/'equipart'
+    noise = f'noise_{args.NOISE_LEVEL}'
+    dataset = baseline/noise/f'simulation_results_{noise}.npz'
+    out = root/'equipart'/(f'reviewer_{args.DISCUSSION_TRAJECTORIES}_t{args.DISCUSSION_END_TIME:g}_seed{args.SEED}_' +
+                           '_'.join(dict.fromkeys(args.DISCUSSION_FEEDBACK_METHODS)))
+    if args.DISCUSSION_FEEDBACK_ONLY:
+        out = out.with_name(out.name + '_feedback_only')
+    out.mkdir(parents=True, exist_ok=True)
+    methods = list(dict.fromkeys(args.DISCUSSION_FEEDBACK_METHODS))
+    model_names = {'SRAN': ('Residual_Network.pth', 'data_inference_residual.pt'),
+                   'VAE': ('ResidualVAE.pth', 'data_inference_vae.pt'),
+                   'TFDM': ('Neural_Network.pth', 'data_inference.pt')}
+    files = [Path(__file__), Path(__file__).parent/'utils/helper.py',
+             Path(__file__).parent/'utils/plot.py', Path(__file__).parent/'utils/feedback_refit.py',
+             Path(__file__).parent/'Example/MC_triad/MC_triad.py']
+    for method in methods:
+        for case in (baseline, root/'equipart'/method):
+            files += [case/noise/'deter1000/final_expressions.txt',
+                      case/noise/'second_stage_10000_constant'/model_names[method][0],
+                      case/noise/'second_stage_10000_independent'/model_names[method][1]]
+    stat = dataset.stat()
+    signature = dict(paths=args.DISCUSSION_TRAJECTORIES, end_time=args.DISCUSSION_END_TIME,
+                     seed=args.SEED, noise=args.NOISE_LEVEL, methods=methods, dt=.01,
+                     dataset=dict(path=str(dataset), size=stat.st_size, mtime_ns=stat.st_mtime_ns),
+                     files={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    saved = config.load_record_checkpoint(out/'inputs.pt')
+    if saved is not None and saved != signature:
+        raise ValueError(f'Reviewer inputs changed; use a fresh feedback root or archive {out}')
+    config.save_record_checkpoint(out/'inputs.pt', signature)
+    config.write_record(out/'experiment_record.txt', signature)
+
+    fit_path = out/'regression_gaussians.npz'
+    if fit_path.is_file():
+        with np.load(fit_path, allow_pickle=False) as bundle:
+            fitted = {k: bundle[k] for k in bundle.files}
+    else:
+        with np.load(dataset, allow_pickle=False) as bundle:
+            data = bundle['dataset']
+        fitted = fit_quadratic_gaussian_baseline(data)
+        del data
+        config.write_record(out/'regression_fit_record.txt', fitted['report'])
+        write_expressions(fitted['expressions'], out/'linear_regression_expressions.txt',
+                          header='Full quadratic ordinary least squares (no physical constraints):', digits=16)
+        write_expressions(fitted['feedback_expressions'], out/'linear_regression_feedback_expressions.txt', digits=16)
+        (out/'feedback_finished_finite_expression.txt').write_text(
+            (out/'linear_regression_expressions.txt').read_text()+'\n'+
+            (out/'linear_regression_feedback_expressions.txt').read_text())
+        for prefix in ('', 'feedback_'):
+            coef = fitted[prefix+'coefficients']
+            A = coef[1:4].T
+            B = np.zeros((3, 3, 3))
+            for j, (a, b) in enumerate(((0,0), (0,1), (0,2), (1,1), (1,2), (2,2)), start=4):
+                B[:, a, b] = coef[j] if a == b else coef[j]/2
+                B[:, b, a] = B[:, a, b]
+            config.write_record(out/f'{prefix}L_D_B_f.txt', dict(
+                convention='drift = (L-D)u + B(u,u) + f; L skew, D symmetric (not restricted to diagonal in plain OLS)',
+                L=((A-A.T)/2).tolist(), D=(-(A+A.T)/2).tolist(), B=B.tolist(), f=coef[0].tolist()))
+            with (out/f'{prefix}gaussian_parameters.txt').open('w') as stream:
+                stream.write('Residual INCREMENT Gaussian MLE: t, mean[3], covariance[3x3 row-major].\n')
+                for n, (mean, covariance) in enumerate(zip(fitted[prefix+'means'], fitted[prefix+'covariances'])):
+                    stream.write(f'{n*.01:.2f} '+' '.join(f'{v:.12g}' for v in np.r_[mean, covariance.ravel()])+'\n')
+        np.savez_compressed(fit_path, **{k: v for k, v in fitted.items() if isinstance(v, np.ndarray)})
+
+    gaussian_path = out/'gaussian_rollouts.npz'
+    if gaussian_path.is_file():
+        gaussian = {}
+        with np.load(gaussian_path, allow_pickle=False) as bundle:
+            for key in bundle.files:
+                group, field = key.split('__', 1)
+                gaussian.setdefault(group, {})[field] = bundle[key]
+    else:
+        gaussian = quadratic_gaussian_rollouts(args, fitted)
+        np.savez_compressed(gaussian_path, **{f'{group}__{field}': value
+                            for group, pack in gaussian.items() for field, value in pack.items()})
+    # Read-only links let the shared rollout load the original checkpoint with
+    # the same two/three-method RNG initialization as the corrected checkpoint.
+    original_root = out/'original_models'
+    for method in ('TFDM', 'SRAN', 'VAE'):
+        link = original_root/'equipart'/method
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.exists():
+            link.symlink_to(baseline.resolve(), target_is_directory=True)
+    errors = {}
+    for mode in dict.fromkeys(args.DISCUSSION_REVIEWER_NOISE_MODES):
+        packs = {}
+        roles = (('feedback', root),) if args.DISCUSSION_FEEDBACK_ONLY else (('original', original_root), ('feedback', root))
+        for label, expression_root in roles:
+            cache = out/f'{label}_{mode}_moments.npz'
+            if cache.is_file():
+                with np.load(cache, allow_pickle=False) as bundle:
+                    pack = {key: bundle[key] for key in bundle.files}
+            else:
+                selected = copy.deepcopy(args)
+                selected.DISCUSSION_FEEDBACK_ROOT = str(expression_root)
+                selected.DISCUSSION_NOISE_MODE = mode
+                selected.LOG_SAVE_PATH = str(out)
+                np.random.seed(args.SEED)
+                torch.manual_seed(args.SEED)
+                print(f'[Reviewer comparison] {label}, {mode}, {args.DISCUSSION_TRAJECTORIES} paths', flush=True)
+                pack = discussion_choice5_rollout(selected, device, plot_composite=False)
+                arrays = {k: v for k, v in pack.items() if isinstance(v, np.ndarray)}
+                if not all(np.isfinite(v).all() for v in arrays.values()):
+                    raise FloatingPointError(f'Nonfinite {label}/{mode} moments')
+                np.savez_compressed(cache, **arrays)
+            overlap = len(gaussian['gt']['Time_ind'])
+            for field in ('mean', 'cov'):
+                np.testing.assert_allclose(pack[field+'_gt'][..., :overlap], gaussian['gt'][field], rtol=1e-6, atol=1e-7)
+            for index in ((0,1,2), (0,1,1), (0,2,2), (1,1,2)):
+                np.testing.assert_allclose(pack['moment3_gt'][index][:overlap], gaussian['gt']['moment3'][index], rtol=1e-6, atol=1e-7)
+            packs[label] = pack
+        if args.DISCUSSION_FEEDBACK_ONLY:
+            errors[mode] = plot_equipart_feedback_only(packs['feedback'], gaussian, methods, mode,
+                            out/f'equipart_feedback_only_{mode}_{args.DISCUSSION_TRAJECTORIES}_t{args.DISCUSSION_END_TIME:g}.pdf')
+        else:
+            errors[mode] = plot_equipart_reviewer_comparison(packs, gaussian, methods, mode,
+                            out/f'equipart_reviewer_{mode}_{args.DISCUSSION_TRAJECTORIES}_t{args.DISCUSSION_END_TIME:g}.pdf')
+    config.write_record(out/'comparison_errors.txt', dict(
+        metric='RMSE on the shared Gaussian-supported interval, plus a separate FEX-only later interval; covariance over its 3 diagonals; third moments over M123, M122, M133, M223',
+        note='Independent evaluation paths; identical paired GT verified. Raw uses fitted/generated noise without truth calibration. Calibrated rescales every model, including both Gaussian controls, to truth mean/std.',
+        errors=errors))
+    print(f'[SUCCESS] Equipartition reviewer comparison saved: {out}', flush=True)
+
 
 # Set device to cpu to avoid torch issues
 print(f"Using device: {args.DEVICE}")
@@ -52,6 +407,10 @@ else:
 # Some parts of this script historically used a lower-case `device` variable.
 # Keep it as an alias for compatibility.
 device = DEVICE
+if args.DISCUSSION_RESULTS_ROOT:
+    base_path = str(Path(args.DISCUSSION_RESULTS_ROOT).expanduser().resolve())
+if args.DISCUSSION_FEEDBACK and args.DISCUSSION_CHOICE not in (None, '3', '5', '6', '7', '8', '9', '10'):
+    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10')
 if args.LOG_SAVE_PATH is None:
     args.LOG_SAVE_PATH = f'{base_path}/{args.params_name}'
 
@@ -62,42 +421,55 @@ print("args.Model:", args.Model)
 
 # Ask user whether to train everything in second stage or skip to calculate the measurements
 print("\n"+ "="*60)
-print("SECOND STAGE: STOCHASTIC OPTIONS")
+print("DISCUSSION")
 print("="*60)
-print("1. Discussion 2: different noise levels test")
-print("2. Discussion 3: different sample sizes test")
+print("1. Discussion 2: ablation table (drift/diffusion approximation error and propagated moment error)")
+print("2. Discussion 3: different noise levels test")
 print(
     "3. Discussion 4: ‖⟨u⟩‖₂ + covariance diagonals + third moments "
     "(5×8 grid: equipart / Forward cascade / dual_cascade / periodic / random cascade)"
 )
-print("4. Discussion 5: off-diagonal covariances (3×3) time indep vs dep")
 print(
-    "5. High-order moments (4th–7th): two 5×8 PDFs (orders 4–5 and 6–7), "
-    "same five regimes as Discussion 4; ⟨M⟩ titles + legend fs=38; Time / ticks / regime labels fs=28; grid on"
+    "5. Discussion 5: high-order moments (4th–7th), origin Stage II and feedback Stage II, "
+    "two 5×8 PDFs (orders 4–5 and 6–7)"
 )
-print("6. Diffusion (random_cascade_deterministic): ‖⟨u⟩‖₂ + cov + ⟨M⟩ (1×8), fontsize 28")
-print(
-    "7. State projections 4×15: FEX-TFDM / FEX-SRAN / FEX-VAE + GT scatter at t=20 "
-    "(five regimes: equipart / forward / dual / periodic / random cascade)"
-)
-print(
-    "8. State projections 3×6 contours: periodic + random cascade (t=5,10,20)"
-)
-print(
-    "9. First moments 5×6: ⟨u1⟩,⟨u2⟩,⟨u3⟩ + log10|pred−GT| per component, five regimes"
-)
-print(
-    "10. Energy modes 5×6: per-dimension energy (no total) + log10|pred−GT|, five regimes"
-)
+print("="*60)
+print("SUPPLEMENTARY MATERIAL")
+print("="*60)
+print("4. Off-diagonal covariances (3×3), time independent vs dependent")
+print("6. Diffusion (random cascade): ‖⟨u⟩‖₂ + covariance + third moments")
+print("7. State projections 4×15 at t=20")
+print("8. State projections 3×6 contours: periodic and random cascade")
+print("9. First moments 5×6")
+print("10. Energy modes 5×6")
+print("11. Sample-size test")
+
+def use_feedback_stage2(selected):
+    """Point a discussion rollout at the saved feedback Stage-II models."""
+    selected.DISCUSSION_FEEDBACK = 'plot'
+    if not getattr(selected, 'DISCUSSION_CHECKPOINT_SAMPLES', None):
+        selected.DISCUSSION_CHECKPOINT_SAMPLES = 10000
 
 while True:
     # choice = '1'  # uncomment for debugging
-    choice = input("\nChoose option (1–10): ").strip()
-    if choice in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]:
+    choice = args.DISCUSSION_CHOICE or input("\nChoose option (1–11): ").strip()
+    if choice in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]:
         break
-    print("Please enter a number from 1 to 10.")
+    print("Please enter a number from 1 to 11.")
+
+if args.DISCUSSION_FEEDBACK and choice not in ('3', '5', '6', '7', '8', '9', '10'):
+    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10')
 
 if choice == '1':
+    from utils.ablation_table import write_ablation_table
+    print("=" * 60)
+    print("[INFO] Discussion 2: ablation of drift/diffusion approximation error and propagated moment error.")
+    print("=" * 60)
+    write_ablation_table(base_path, noise_level=args.NOISE_LEVEL, seed=args.SEED, device=str(DEVICE))
+
+elif choice == '2':
+    print("=" * 60)
+    print("[INFO] Discussion 3: different noise levels.")
     print("=" * 60)
     # Get coefficients for all three regimes (equipart, cascade, dual_cascade)
     coefficients_equipart = get_coefficients(
@@ -133,7 +505,9 @@ if choice == '1':
     # Optional: plot the original energy-conservation diagnostic
     # plot_energy_conservation(coefficients_equipart, noise_levels=noise_levels, save_dir=args.LOG_SAVE_PATH)
 
-elif choice == '2':
+elif choice == '11':
+    print("=" * 60)
+    print("[INFO] Supplementary: sample-size test.")
     print("=" * 60)
     # Nonlinear terms graph from FINAK_EXPR_SAMPLE.txt (same plot style, x-axis = sample size)
     # Paths: Results/equipart, Results/cascade, Results/dual_cascade
@@ -180,8 +554,53 @@ elif choice == '3':
     # Use the 10000-sample checkpoints on disk, but run many more Monte Carlo
     # paths for the discussion figures.
     args.DISCUSSION_CHECKPOINT_SAMPLES = 10000
-    args.DISCUSSION_TRAJECTORIES = int(getattr(args, "RESIDUAL_SAMPLES", 10000)) * 50
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES) * 50
+    if args.DISCUSSION_TRAJECTORIES < 2:
+        raise ValueError('At least two Monte Carlo trajectories are required')
     args.DISCUSSION_STORE_TRAJECTORIES = False
+    discussion4_rows = dict(equipart='Equipartition', cascade='Forward cascade',
+                           dual_cascade='Dual cascade', periodic_cascade='Periodic cascade',
+                           random_cascade_deterministic='Random cascade')
+    selected_regimes = args.DISCUSSION_REGIMES or tuple(discussion4_rows)
+    filename = 'discussion_choice4_cov_moments_grid.pdf'
+    if args.DISCUSSION_END_TIME != 20 or args.DISCUSSION_NOISE_MODE != 'calibrated':
+        filename = filename.removesuffix('.pdf') + f'_t{args.DISCUSSION_END_TIME:g}_{args.DISCUSSION_NOISE_MODE}.pdf'
+    figure_dir = Path(base_path)
+    phase = args.DISCUSSION_FEEDBACK or 'run'
+    args.DISCUSSION_FEEDBACK = phase
+    config.record_console(figure_dir/'discussion4_log.txt')
+    print('[INFO] Final Discussion 4 is the feedback comparison.')
+    print('[INFO] Feedback expressions and Stage-II reruns are saved in each '
+          f'case under noise_{args.NOISE_LEVEL}/feedback/<method>.')
+    print(f'[INFO] Rollout noise mode: {args.DISCUSSION_NOISE_MODE}.')
+    pending = discussion4_feedback(args, base_path, device)
+    if phase in ('prepare', 'train'):
+        raise SystemExit(0)
+    if pending:
+        print('[INFO] Feedback figure waits for: ' + ', '.join(pending), flush=True)
+        raise SystemExit(0)
+    for regime in selected_regimes:
+        run_case_feed_figures(args, base_path, device, regime, discussion4_rows[regime])
+    from utils.helper import gaussian_baseline_for_case
+    origin_packs = []
+    for regime in selected_regimes:
+        cache = (Path(base_path)/regime/f'noise_{args.NOISE_LEVEL}'/'feedback'/'figure_cache'/
+                 f'origin_{args.DISCUSSION_TRAJECTORIES}_t{args.DISCUSSION_END_TIME:g}_{args.DISCUSSION_NOISE_MODE}_seed{args.SEED}.npz')
+        with np.load(cache, allow_pickle=False) as data:
+            pack = {key: data[key] for key in data.files}
+        pack['feedback'] = False
+        pack['feedback_methods'] = np.asarray(['TFDM', 'SRAN', 'VAE'])
+        ols_gauss, _feedback_gauss = gaussian_baseline_for_case(args, f'{base_path}/{regime}')
+        pack['gaussian_ols'] = ols_gauss
+        origin_packs.append(pack)
+    plot_discussion_cov_moments_grid(
+        origin_packs,
+        save_path=str(figure_dir/'discussion_choice4_origin_stage2_cov_moments_grid.pdf'),
+        row_labels=[discussion4_rows[name] for name in selected_regimes],
+        fs=28,
+        log_label='discussion choice 4 origin Stage II grid (5×8)',
+    )
+    args.DISCUSSION_FEEDBACK = 'plot'
     print(
         f"[INFO] Discussion 4 Monte Carlo trajectories per regime: "
         f"{args.DISCUSSION_TRAJECTORIES}"
@@ -195,23 +614,12 @@ elif choice == '3':
             rollout_worker=lambda plot_composite=False: discussion_choice5_rollout(
                 args, device, plot_composite=plot_composite
             ),
-            regimes=(
-                "equipart",
-                "cascade",
-                "dual_cascade",
-                "periodic_cascade",
-                "random_cascade_deterministic",
-            ),
-            row_labels=(
-                "Equipartition",
-                "Forward cascade",
-                "Dual cascade",
-                "Periodic cascade",
-                "Random cascade",
-            ),
-            save_filename="discussion_choice4_cov_moments_grid.pdf",
+            regimes=selected_regimes,
+            row_labels=[discussion4_rows[name] for name in selected_regimes],
+            save_filename=filename,
             fs=28,
             log_label="discussion choice 4 grid (5×8)",
+            save_dir=str(figure_dir),
         )
     finally:
         for _name in ("DISCUSSION_CHECKPOINT_SAMPLES",
@@ -222,7 +630,7 @@ elif choice == '3':
 
 elif choice == '4':
     print("=" * 60)
-    print("[INFO] Discussion 5: 3×3 off-diagonal cov (time indep vs dep).")
+    print("[INFO] Supplementary: 3×3 off-diagonal cov (time indep vs dep).")
     print("=" * 60)
     run_discussion_choice5_offdiagonal_cov_grid(
         args,
@@ -238,15 +646,12 @@ elif choice == '4':
 elif choice == "5":
     print("=" * 60)
     print(
-        "[INFO] High-order moments (4th–7th): two 5×8 PDFs — "
-        "discussion_choice5_high_order_moments_order45_5x8_grid.pdf and …_order67_…; "
-        "GT / FEX-SRAN / FEX-TFDM / FEX-VAE; ⟨M⟩ titles + legend fs=38; Time / ticks / regime labels fs=28; grid on."
+        "[INFO] Discussion 5: high-order moments (4th–7th), origin Stage II (FEX-TFDM, OLS + Gaussian) "
+        "and feedback Stage II (Feedback-FEX-TFDM, OLS + Gaussian + feedback)."
     )
     print("=" * 60)
-    # Same checkpoint / Monte Carlo scaling as Discussion 4; moments 4–7 are accumulated
-    # per timestep so we do not store full (NPATH, 3, Nt) tensors.
     args.DISCUSSION_CHECKPOINT_SAMPLES = 10000
-    args.DISCUSSION_TRAJECTORIES = int(getattr(args, "RESIDUAL_SAMPLES", 10000)) * 50
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(getattr(args, "RESIDUAL_SAMPLES", 10000)) * 50
     args.DISCUSSION_STORE_TRAJECTORIES = False
     args.DISCUSSION_PRECOMPUTE_HIGH_ORDER_MOMENTS = True
     print(
@@ -254,32 +659,38 @@ elif choice == "5":
         f"{args.DISCUSSION_TRAJECTORIES} (checkpoints from second_stage_10000_*)."
     )
     try:
-        run_discussion_choice5_high_order_moments_grid(
-            args,
-            base_path=base_path,
-            dir_example=DIR_EXAMPLE,
-            model_name=args.Model,
-            rollout_worker=lambda plot_composite=False: discussion_choice5_rollout(
-                args, device, plot_composite=plot_composite
-            ),
-            regimes=(
-                "equipart",
-                "cascade",
-                "dual_cascade",
-                "periodic_cascade",
-                "random_cascade_deterministic",
-            ),
-            row_labels=(
-                "Equipartition",
-                "Forward cascade",
-                "Dual cascade",
-                "Periodic cascade",
-                "Random cascade",
-            ),
-            fs=38,
-            fs_xaxis=28,
-            fs_yaxis=28,
-        )
+        for stage in ("origin", "feedback"):
+            if stage == "feedback":
+                use_feedback_stage2(args)
+            else:
+                args.DISCUSSION_FEEDBACK = None
+            print(f"[INFO] High-order stage: {stage}", flush=True)
+            run_discussion_choice5_high_order_moments_grid(
+                args,
+                base_path=base_path,
+                dir_example=DIR_EXAMPLE,
+                model_name=args.Model,
+                rollout_worker=lambda plot_composite=False: discussion_choice5_rollout(
+                    args, device, plot_composite=plot_composite
+                ),
+                regimes=(
+                    "equipart",
+                    "cascade",
+                    "dual_cascade",
+                    "periodic_cascade",
+                    "random_cascade_deterministic",
+                ),
+                row_labels=(
+                    "Equipartition",
+                    "Forward cascade",
+                    "Dual cascade",
+                    "Periodic cascade",
+                    "Random cascade",
+                ),
+                fs=38,
+                fs_xaxis=28,
+                fs_yaxis=28,
+            )
     finally:
         for _name in (
             "DISCUSSION_CHECKPOINT_SAMPLES",
@@ -291,12 +702,15 @@ elif choice == "5":
                 delattr(args, _name)
 
 elif choice == "6":
+    use_feedback_stage2(args)
     # Same figure builder as option 3: plot_discussion_cov_moments_grid (row labels, ticks, margins).
     print("=" * 60)
     print(
-        "[INFO] Diffusion (random_cascade_deterministic): 1×8 ‖⟨u⟩‖₂ + cov diagonals + ⟨M⟩, fs=28."
+        "[INFO] Supplementary: diffusion (random cascade), feedback Stage II, 1×8 ‖⟨u⟩‖₂ + cov + ⟨M⟩."
     )
     print("=" * 60)
+    args.DISCUSSION_STORE_TRAJECTORIES = False
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES) * 50
     run_discussion_cov_moments_grid(
         args,
         base_path=base_path,
@@ -313,12 +727,13 @@ elif choice == "6":
     )
 
 elif choice == "7":
+    use_feedback_stage2(args)
     print("=" * 60)
     print(
-        "[INFO] State projections 4×15 at t=20: five regimes × three projection pairs; "
-        "fs=40; FEX-TFDM / FEX-SRAN / FEX-VAE + GT; x-axis per column from GT row (3 ticks)."
+        "[INFO] Supplementary: state projections 4×15 at t=20, feedback Stage II."
     )
     print("=" * 60)
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES)
     out_pdf = os.path.join(
         base_path,
         "discussion_state_projections_4x15_t20_scatter_methods_gt_density.pdf",
@@ -364,16 +779,18 @@ elif choice == "7":
         periodic_cascade_yticks=(-5.0, 0.0, 5.0),
         random_cascade_case_name="Random cascade",
         random_cascade_yticks=(-0.3, 0.0, 0.3),
+        feedback_models=True,
     )
     print(f"[SAVED] {saved}")
 
 elif choice == "8":
+    use_feedback_stage2(args)
     print("=" * 60)
     print(
-        "[INFO] State projections 3×6 contours: periodic + random cascade (ground truth only), "
-        "times t=5, 10, 20."
+        "[INFO] Supplementary: state projections 3×6 contours, periodic and random cascade."
     )
     print("=" * 60)
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES)
 
     out_contour = os.path.join(
         base_path,
@@ -406,12 +823,14 @@ elif choice == "8":
     print(f"[SAVED] {saved}")
 
 elif choice == "9":
+    use_feedback_stage2(args)
     print("=" * 60)
     print(
-        "[INFO] First moments 5×6: means + log10|mean_pred−mean_GT| "
-        "(FEX-TFDM / FEX-SRAN / FEX-VAE; see rollout print block)."
+        "[INFO] Supplementary: first moments 5×6, feedback Stage II."
     )
     print("=" * 60)
+    args.DISCUSSION_STORE_TRAJECTORIES = False
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES) * 50
     out_pdf = os.path.join(
         base_path, "discussion_first_moments_5x3_five_regimes.pdf"
     )
@@ -437,11 +856,14 @@ elif choice == "9":
     print(f"[SAVED] {saved}")
 
 elif choice == "10":
+    use_feedback_stage2(args)
     print("=" * 60)
     print(
-        "[INFO] Energy modes 5×6: modes 1–3 only (no total) + log10|energy_pred−energy_GT|."
+        "[INFO] Supplementary: energy modes 5×6, feedback Stage II."
     )
     print("=" * 60)
+    args.DISCUSSION_STORE_TRAJECTORIES = False
+    args.DISCUSSION_TRAJECTORIES = args.DISCUSSION_TRAJECTORIES or int(args.RESIDUAL_SAMPLES) * 50
     out_pdf = os.path.join(
         base_path, "discussion_energy_modes_5x6_five_regimes.pdf"
     )

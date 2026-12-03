@@ -25,8 +25,8 @@ def discover_models(noise_dir):
         for folder in sorted(parent.glob('second_stage_*_constant')):
             stats_dir = folder.with_name(folder.name.replace('_constant', '_independent'))
             for kind, filename, stats in (
-                ('SRAN', 'Neural_Network.pth', 'data_inference.pt'),
-                ('TFDM', 'Residual_Network.pth', 'data_inference_residual.pt'),
+                ('TFDM', 'Neural_Network.pth', 'data_inference.pt'),
+                ('SRAN', 'Residual_Network.pth', 'data_inference_residual.pt'),
                 ('VAE', 'ResidualVAE.pth', 'data_inference_vae.pt'),
             ):
                 if (folder / filename).is_file() and (stats_dir / stats).is_file():
@@ -80,15 +80,15 @@ def sample_model(asset, count=100000, seed=1234, diff_scale=20.0, time_steps=Non
     with torch.no_grad():
         if asset.stats is not None:
             stats = load(asset.stats)
-            filenames = {'SRAN': 'Neural_Network.pth', 'TFDM': 'Residual_Network.pth', 'VAE': 'ResidualVAE.pth'}
+            filenames = {'TFDM': 'Neural_Network.pth', 'SRAN': 'Residual_Network.pth', 'VAE': 'ResidualVAE.pth'}
             weights = load(asset.directory / filenames[asset.kind])
             for start in range(0, count, 4096):
                 n = min(4096, count - start)
                 z = torch.randn(n, 3, generator=rng)
-                if asset.kind == 'SRAN':
+                if asset.kind == 'TFDM':
                     y = fn(weights, normalize(z, stats, 'ZT_mean', 'ZT_std'))
                     y = unscale(y, stats, 'ODE_mean', 'ODE_std', diff_scale)
-                elif asset.kind == 'TFDM':
+                elif asset.kind == 'SRAN':
                     y = fn(weights, normalize(z, stats, 'U_mean', 'U_std'))
                     y = unscale(y, stats, 'RES_mean', 'RES_std', 1.0)
                 else:

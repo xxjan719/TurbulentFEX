@@ -239,7 +239,9 @@ def parser():
     for flag in ('energy', 'skew', 'prune', 'tune'):
         ap.add_argument('--no-' + flag, action='store_true')
     ap.add_argument('--out', type=Path, help='New output directory (must not already exist)')
-    ap.add_argument('--prepare-stage2', action='store_true', help='Create a separate perturbed-cascade seed folder for Stage-II retraining')
+    ap.add_argument('--prepare-stage2', action='store_true', help='Create a separate case folder for Stage-II retraining')
+    ap.add_argument('--expression-file', type=Path, help='Explicit recovered expressions (e.g. saved periodic pool selection)')
+    ap.add_argument('--dataset', type=Path, help='Explicit training dataset used by the baseline Stage-II run')
     ap.add_argument('--resume', action='store_true', help='Reuse completed feedback only when all recorded inputs/settings match')
     ap.add_argument('--dry-run', action='store_true', help='Resolve inputs without loading data or running feedback')
     return ap
@@ -254,9 +256,9 @@ def main(argv=None):
         ap.error('Require h/diff-scale/chunk/max-traj > 0, sample-count >= 2, delta >= 0, 0 < alpha < 1')
     if args.training_indices and args.max_traj:
         ap.error('--training-indices and --max-traj cannot be combined')
-    if args.prepare_stage2 and (args.case != 'perturbed_cascade' or args.out is None):
-        ap.error('--prepare-stage2 requires --case perturbed_cascade and --out ending in seed_<seed>')
-    if args.prepare_stage2 and args.out.name != f'seed_{args.seed}':
+    if args.prepare_stage2 and (args.case is None or args.out is None):
+        ap.error('--prepare-stage2 requires --case and a separate --out directory')
+    if args.prepare_stage2 and args.case == 'perturbed_cascade' and args.out.name != f'seed_{args.seed}':
         ap.error(f'--out must end in seed_{args.seed} for Stage-II compatibility')
     if not np.isfinite(args.epsilon) or args.epsilon < 0:
         ap.error('epsilon must be finite and nonnegative')
@@ -295,6 +297,10 @@ def main(argv=None):
         record_console(noise_dir/f'log_feedback_{args.model or "selected"}_{args.noise_level}.txt')
     print(f'[feedback] Selected {args.case}, {noise_dir.name}')
     expr, data = resolve_inputs(noise_dir)
+    expr = args.expression_file.resolve() if args.expression_file else expr
+    data = args.dataset.resolve() if args.dataset else data
+    if not expr.is_file() or not data.is_file():
+        raise FileNotFoundError(f'Missing feedback input: expressions={expr}, dataset={data}')
     if args.case == 'perturbed_cascade':
         check_perturbed_dataset(data, args.epsilon)
         provenance = load_record_checkpoint(noise_dir/'stage2_input_checkpoint.pt',

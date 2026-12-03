@@ -12,6 +12,8 @@ import torch.nn as nn
 from utils import *
 from utils.helper import (
     ResidualVAE,
+    flatten_trajectory_samples,
+    pair_gaussian_residuals,
     build_tmM_eval,
     compute_selected_nth_order_moments,
     MOMENT_4_INDICES,
@@ -35,7 +37,7 @@ import config
 
 # Import specific functions from ODE Parser
 args = config.parse_args()
-if args.params_name == 'perturbed_cascade':
+if args.params_name == 'perturbed_cascade' or args.CASE_DIR:
     log_device = args.DEVICE if torch.cuda.is_available() and args.DEVICE != 'cpu' else 'cpu'
     if log_device == 'auto':
         log_device = 'cuda:0'
@@ -86,7 +88,22 @@ if args.params_name == 'perturbed_cascade':
     print(f'[INFO] Stage-I expressions: {stage2_paths.expressions}')
     print(f'[INFO] Stage-I data: {dataset_path}')
 elif args.CASE_DIR is not None:
-    raise ValueError('--CASE_DIR is currently supported only for perturbed_cascade.')
+    from types import SimpleNamespace
+    model_PATH = Path(args.CASE_DIR).expanduser().resolve()
+    noise_dir = model_PATH / f'noise_{args.NOISE_LEVEL}'
+    expression_file = noise_dir / 'deter1000/final_expressions.txt'
+    dataset_path = noise_dir / f'simulation_results_noise_{args.NOISE_LEVEL}.npz'
+    if not expression_file.is_file() or not dataset_path.is_file():
+        raise FileNotFoundError(f'Prepared Stage-II inputs missing under {noise_dir}')
+    check_stage2_inputs(SimpleNamespace(dataset=dataset_path, expressions=expression_file,
+                                       noise_dir=noise_dir),
+                        args.PERTURB_EPSILON, args.SEED, args.NOISE_LEVEL,
+                        case=args.params_name)
+    save_dir = str(noise_dir / f'second_stage_{args.RESIDUAL_SAMPLES}_constant')
+    FEX_model_learned = partial(FEX_model_learned, expression_file=expression_file)
+    FEX_with_force_model_learned = partial(FEX_with_force_model_learned, expression_file=expression_file)
+    print(f'[INFO] Feedback expressions: {expression_file}')
+    print(f'[INFO] Stage-I data: {dataset_path}')
 os.makedirs(save_dir, exist_ok=True)
 print("="*60)
 
@@ -96,9 +113,9 @@ print("="*60)
 print("\n"+ "="*60)
 print("SECOND STAGE: STOCHASTIC OPTIONS")
 print("="*60)
-print("1. Train to learn stochastic part in time independent case")
+print("1. Train TFDM (ODE targets, then stochastic-map network)")
 print("2. Train ResidualVAE (encoder q(z|R), sample z, decoder; rollout: z~N(0,I) -> R_hat)")
-print("3. Train Residual NN (Gaussian z(3) -> residual), with identity-moment regularization")
+print("3. Train SRAN / Residual NN (Gaussian z(3) -> residual), with empirical-moment regularization")
 print("4. Skip Training and generate the prediction results")
 print("="*60)
 
@@ -110,8 +127,28 @@ while True:
     else:
         print("Please enter '1', '2', '3', or '4'.")
 
+if choice in ('1', '2', '3'):
+    import hashlib
+    training_record_path = Path(model_PATH)/f'noise_{args.NOISE_LEVEL}'/'raw_training_checkpoint.pt'
+    training_signature = dict(version=2, seed=args.SEED, diff_scale=args.DIFF_SCALE,
+        changes='component/time layout; full ODE coverage; coordinate-rank residual pairing; empirical physical moments; VAE prior-generation moments',
+        source={name: hashlib.sha256(Path(__file__).parent.joinpath(name).read_bytes()).hexdigest()
+                for name in ('2stage_stochastic_time_independent.py', 'utils/helper.py', 'utils/ODEParser.py')})
+    previous_training = config.load_record_checkpoint(training_record_path)
+    if previous_training is not None and previous_training != training_signature:
+        raise RuntimeError('Raw-training implementation changed; use a fresh CASE_DIR.')
+    if previous_training is None:
+        cached = any(Path(save_dir).glob('*.pth')) or any(training_record_path.parent.glob('second_stage_*_independent/*.npy'))
+        if cached:
+            raise RuntimeError('Existing Stage-II files predate corrected raw training; use a fresh CASE_DIR to preserve legacy results.')
+        config.save_record_checkpoint(training_record_path, training_signature)
+        config.write_record(training_record_path.with_name('raw_training_record.txt'), training_signature)
+
 if choice == '1':
     print("\n[INFO] Training everything in second stage...")
+    # Keep the same samples, neighbors and solver steps on a memory-limited Mac.
+    # CPU working batches limit memory; every selected ODE target is computed.
+    low_memory_ode = bool(args.CASE_DIR and device.type == 'cpu')
     
     # Add noise level selection
     print("\n" + "="*60)
@@ -181,15 +218,16 @@ if choice == '1':
         print(f'[INFO] the residual shape is {residuals.shape},the state of dyamics is {u_current.shape}')
 
         # Use original data structure to preserve proper indexing
-        residuals_current_train = residuals[:300,:,:]  # Shape: (MC_samples, 3, 1000)
-        u_current_train = u_current[:300,:,:]  # Shape: (MC_samples, 3, 1000)
+        residuals_current_train = residuals[:300,:,:].copy()  # Shape: (MC_samples, 3, 1000)
+        u_current_train = u_current[:300,:,:].copy()  # Shape: (MC_samples, 3, 1000)
+        del residuals, u_current
 
         # Flatten while preserving trajectory structure
-        residuals_train_flat = residuals_current_train.reshape(-1, residuals_current_train.shape[1])  # Shape: (MC_samples*1000, 3)
+        residuals_train_flat = flatten_trajectory_samples(residuals_current_train)  # Shape: (MC_samples*1000, 3)
         # Scale residuals with scaler (per-dimension) like 2stage_stochastic_time_dependent.py / generate_second_step
         scaler = np.ones(3) * args.DIFF_SCALE
         residuals_train_flat = residuals_train_flat * scaler
-        u_current_train_flat = u_current_train.reshape(-1, u_current_train.shape[1])  # Shape: (MC_samples*1000, 3)
+        u_current_train_flat = flatten_trajectory_samples(u_current_train)  # Shape: (MC_samples*1000, 3)
 
         print(f'[INFO] the residual shape is {residuals_train_flat.shape},the state of dyamics is {u_current_train_flat.shape}')
         train_size = 100000
@@ -204,7 +242,11 @@ if choice == '1':
         print(f'[INFO] u_train shape is {u_train.shape}')
         # Use u_train as the reference set to ensure proper indexing
         if not os.path.exists(os.path.join(independent_save_dir,'indices_uint32.npy')):
-            indices = process_chunk_faiss_cpu(it_n_index, it_size_utrain, short_size, u_current_train_flat, u_train, train_size,3)
+            search_options = (dict(sample_batch_size=len(u_current_train_flat),
+                                   compute_mode='donot_use_mm_for_euclid_dist')
+                              if low_memory_ode else {})
+            indices = process_chunk_faiss_cpu(it_n_index, it_size_utrain, short_size, u_current_train_flat, u_train, train_size,3,
+                                              **search_options)
             print(indices)
             #indices = indices.astype(np.uint32)
             #np.save(os.path.join(independent_save_dir, "indices_uint32.npy"), indices)
@@ -218,9 +260,15 @@ if choice == '1':
             z_short = np.empty((n_train, k), dtype=residuals_train_flat.dtype)
         else:
             z_dim = residuals_train_flat.shape[1]
-            z_short = np.empty((n_train, k, z_dim), dtype=residuals_train_flat.dtype)
+            shape = (n_train, k, z_dim)
+            z_short = (np.lib.format.open_memmap(os.path.join(independent_save_dir, 'residuals_short.npy'),
+                       mode='w+', dtype=residuals_train_flat.dtype, shape=shape)
+                       if low_memory_ode else np.empty(shape, dtype=residuals_train_flat.dtype))
 
-        u_short = np.empty((n_train, k, u_dim), dtype=u_current_train_flat.dtype)
+        shape = (n_train, k, u_dim)
+        u_short = (np.lib.format.open_memmap(os.path.join(independent_save_dir, 'u_short.npy'),
+                   mode='w+', dtype=u_current_train_flat.dtype, shape=shape)
+                   if low_memory_ode else np.empty(shape, dtype=u_current_train_flat.dtype))
 
         batch_rows = 10   # try 50 / 100 / 200
 
@@ -245,13 +293,47 @@ if choice == '1':
         if not os.path.exists(os.path.join(independent_save_dir,'ODE_Solution.npy')) and not os.path.exists(os.path.join(independent_save_dir,'ZT_Solution.npy')):
             ZT_Solution = np.random.randn(train_size,3)
             ODE_Solution = np.zeros((train_size,3))
-            it_size = min(train_size,60000)
-            it_n = int(train_size/it_size)
+            processed_rows = train_size
+            it_size = min(train_size, 5000 if low_memory_ode else 60000)
+            it_n = (processed_rows + it_size - 1) // it_size
+            print(f'[INFO] TFDM ODE coverage: {processed_rows}/{train_size}; all selected targets computed.')
             ODEsolver_time_steps = 2000
+            completed_rows = 0
+            if low_memory_ode:
+                import hashlib
+                progress_dir = Path(independent_save_dir)
+                progress_path = progress_dir / 'ode_progress.pt'
+                partial_path = progress_dir / 'ODE_partial.npy'
+                data_stat = Path(dataset_path).stat()
+                ode_signature = dict(
+                    training_version=2, seed=args.SEED, case=args.params_name, diff_scale=args.DIFF_SCALE,
+                    dataset=(str(Path(dataset_path).resolve()), data_stat.st_size, data_stat.st_mtime_ns),
+                    expression=hashlib.sha256((Path(model_PATH)/f'noise_{args.NOISE_LEVEL}'/'deter1000/final_expressions.txt').read_bytes()).hexdigest(),
+                    initial_targets=hashlib.sha256(ZT_Solution.tobytes()).hexdigest(),
+                    selected_rows=hashlib.sha256(select_row_indices.tobytes()).hexdigest(),
+                    solver=hashlib.sha256(Path(__file__).with_name('utils').joinpath('ODEParser.py').read_bytes()).hexdigest(),
+                    train_size=train_size, neighbors=short_size, steps=ODEsolver_time_steps,
+                    processed_rows=processed_rows, batch_rows=it_size,
+                )
+                progress = config.load_record_checkpoint(progress_path)
+                if progress is not None:
+                    if progress.get('signature') != ode_signature:
+                        raise RuntimeError('TFDM partial ODE inputs changed; archive the partial checkpoint before rerunning.')
+                    if not partial_path.is_file() or hashlib.sha256(partial_path.read_bytes()).hexdigest() != progress['sha256']:
+                        raise RuntimeError('TFDM partial ODE checkpoint is missing or damaged.')
+                    completed_rows = progress['completed_rows']
+                    if not 0 <= completed_rows <= processed_rows or (completed_rows != processed_rows and completed_rows % it_size):
+                        raise RuntimeError('Invalid TFDM completed-row checkpoint.')
+                    ODE_Solution = np.load(partial_path, allow_pickle=False)
+                    if ODE_Solution.shape != ZT_Solution.shape or not np.isfinite(ODE_Solution).all() or np.any(ODE_Solution[completed_rows:]):
+                        raise RuntimeError('Invalid TFDM partial target array.')
+                    print(f'[INFO] Resuming TFDM ODE targets at row {completed_rows}/{processed_rows}.')
             torch.cuda.empty_cache()
             for jj in range(it_n):
                 start_indx = jj*it_size
-                end_idx = min((jj+1)*it_size,train_size)
+                end_idx = min((jj+1)*it_size,processed_rows)
+                if end_idx <= completed_rows:
+                    continue
                 print(f'[INFO] the start index is {start_indx}, the end index is {end_idx}')
                 it_ZT =torch.tensor(ZT_Solution[start_indx:end_idx,:],dtype=torch.float32,device=device)
                 it_u0 = torch.tensor(u_train[start_indx:end_idx,:],dtype=torch.float32,device=device)
@@ -259,14 +341,28 @@ if choice == '1':
                 u_mini_batch = torch.tensor(u_short[start_indx:end_idx]).to(device)
                 z_mini_batch = torch.tensor(z_short[start_indx:end_idx]).to(device)
                 ODE_Solution[start_indx:end_idx,:] = ODE_solver_chunk(it_ZT,u_mini_batch,z_mini_batch,it_u0,ODEsolver_time_steps).to('cpu').detach().numpy()
+                del u_mini_batch, z_mini_batch
+                if low_memory_ode:
+                    temporary = partial_path.with_suffix('.tmp.npy')
+                    np.save(temporary, ODE_Solution)
+                    os.replace(temporary, partial_path)
+                    progress = dict(signature=ode_signature, completed_rows=end_idx,
+                                    sha256=hashlib.sha256(partial_path.read_bytes()).hexdigest())
+                    config.save_record_checkpoint(progress_path, progress)
+                    config.write_record(progress_dir/'ode_progress.txt', progress)
+                    print(f'[INFO] Saved TFDM ODE progress: {end_idx}/{processed_rows} rows.', flush=True)
                 if jj % 5==0:
                     print(f'[INFO] the {jj}th iteration is done')
 
             print(f'[INFO] the ODE solution shape is: {ODE_Solution.shape}')
             np.save(os.path.join(independent_save_dir, "ODE_Solution.npy"), ODE_Solution)
             np.save(os.path.join(independent_save_dir, "ZT_Solution.npy"), ZT_Solution)
-            np.save(os.path.join(independent_save_dir, "u_short.npy"), u_short)
-            np.save(os.path.join(independent_save_dir, "residuals_short.npy"), z_short)
+            if low_memory_ode:
+                u_short.flush()
+                z_short.flush()
+            else:
+                np.save(os.path.join(independent_save_dir, "u_short.npy"), u_short)
+                np.save(os.path.join(independent_save_dir, "residuals_short.npy"), z_short)
             np.save(os.path.join(independent_save_dir, "select_row_indices.npy"), select_row_indices)
             np.save(os.path.join(independent_save_dir, "short_indices.npy"), indices)
         else:
@@ -402,7 +498,7 @@ elif choice == '2':
 
     # Use first 300 trajectories for building a residual dataset.
     residuals_current_train = residuals[:300, :, :]  # (MC_samples, 3, time_steps)
-    residuals_train_flat = residuals_current_train.reshape(-1, residuals_current_train.shape[1])  # (MC_samples*time_steps, 3)
+    residuals_train_flat = flatten_trajectory_samples(residuals_current_train)  # (MC_samples*time_steps, 3)
     scaler = np.ones(3) * args.DIFF_SCALE
     residuals_train_flat = residuals_train_flat * scaler
 
@@ -416,6 +512,7 @@ elif choice == '2':
     NTrain = int(train_size * 0.8)
     RES_train = RES_shuffled[:NTrain, :]
     RES_test = RES_shuffled[NTrain:, :]
+    NTest = len(RES_test)
 
     RES_mean = np.mean(RES_shuffled, axis=0, keepdims=True)
     RES_std = np.std(RES_shuffled, axis=0, keepdims=True)
@@ -431,13 +528,22 @@ elif choice == '2':
     hid_dim = 50
     beta_kl = 1e-3
     alpha_mean = 1.0  # reconstruction (normalized R)
-    alpha_var = 0.1  # Gram term: sample second moment / dt ~ I (same as Residual NN)
+    alpha_var = 0.1  # Prior-generation mean/second moments matched to observed residuals.
     n_iter = 2000
 
     vae = ResidualVAE(3, 3, latent_dim=latent_dim, hid_dim=hid_dim).to(device)
     optimizer = torch.optim.Adam(vae.parameters(), lr=0.01, weight_decay=1e-6)
     mse = nn.MSELoss()
-    eye3 = torch.eye(3, device=device)
+    physical_scale = float(args.DIFF_SCALE)
+    target_phys = (RES_train_normal * RES_std_t + RES_mean_t) / physical_scale
+    target_mean = target_phys.mean(0, keepdim=True)
+    target_gram = (target_phys.T @ target_phys) / (NTrain * dt)
+    target_val_phys = (RES_test_normal * RES_std_t + RES_mean_t) / physical_scale
+    target_val_mean = target_val_phys.mean(0, keepdim=True)
+    target_val_gram = (target_val_phys.T @ target_val_phys) / (NTest * dt)
+    physical_std = RES_std_t / physical_scale
+    prior_val_generator = torch.Generator(device=device).manual_seed(args.SEED + 1)
+    prior_val_z = torch.randn(NTest, latent_dim, generator=prior_val_generator, device=device)
 
     best_valid_err = float('inf')
     best_state = None
@@ -450,9 +556,11 @@ elif choice == '2':
         recon_loss = mse(r_hat, RES_train_normal)
         kl_loss = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
 
-        pred_phys = r_hat * RES_std_t + RES_mean_t
+        prior_r_hat = vae.decode(torch.randn(NTrain, latent_dim, device=device))
+        pred_phys = (prior_r_hat * RES_std_t + RES_mean_t) / physical_scale
         gram = (pred_phys.T @ pred_phys) / (pred_phys.shape[0] * dt)
-        gram_loss = mse(gram, eye3)
+        gram_loss = mse(gram, target_gram) + mse(pred_phys.mean(0, keepdim=True) / physical_std,
+                                               target_mean / physical_std)
 
         loss = alpha_mean * recon_loss + alpha_var * gram_loss + beta_kl * kl_loss
         loss.backward()
@@ -463,9 +571,11 @@ elif choice == '2':
             r_hat_val, mu_val, logvar_val = vae(RES_test_normal)
             recon_val = mse(r_hat_val, RES_test_normal)
             kl_val = -0.5 * torch.mean(1 + logvar_val - mu_val.pow(2) - logvar_val.exp())
-            pred_phys_val = r_hat_val * RES_std_t + RES_mean_t
+            prior_r_hat_val = vae.decode(prior_val_z)
+            pred_phys_val = (prior_r_hat_val * RES_std_t + RES_mean_t) / physical_scale
             gram_val = (pred_phys_val.T @ pred_phys_val) / (pred_phys_val.shape[0] * dt)
-            gram_val_loss = mse(gram_val, eye3)
+            gram_val_loss = mse(gram_val, target_val_gram) + mse(pred_phys_val.mean(0, keepdim=True) / physical_std,
+                                                               target_val_mean / physical_std)
             valid_loss = alpha_mean * recon_val + alpha_var * gram_val_loss + beta_kl * kl_val
 
         if valid_loss.item() < best_valid_err:
@@ -499,7 +609,7 @@ elif choice == '2':
     )
     print(f'[VAE] Saved stats to: {vae_stats_path}')
 elif choice == '3':
-    print("\n[INFO] Training Residual NN (Gaussian z(3) -> residual)...")
+    print("\n[INFO] Training SRAN / Residual NN (Gaussian z(3) -> residual)...")
     independent_save_dir = os.path.join(model_PATH, f'noise_{args.NOISE_LEVEL}', f'second_stage_{args.RESIDUAL_SAMPLES}_independent')
     os.makedirs(independent_save_dir, exist_ok=True)
     print(f'[INFO] Using independent save directory: {independent_save_dir}')
@@ -551,13 +661,8 @@ elif choice == '3':
     U_data = np.random.randn(n_use, 3).astype(np.float32)
     R_data = r_flat[sel].astype(np.float32)
 
-    # If z and r are drawn independently, minimizing E[||f(z)-r||^2] drives f(z) ≈ E[r]
-    # (constant in z), which hurts rollout statistics. Pair by sorting both sets on ||·||
-    # so each row is a monotone 1D coupling; row multisets (hence marginals) are unchanged.
-    nu = np.linalg.norm(U_data, axis=1)
-    nr = np.linalg.norm(R_data, axis=1)
-    U_data = U_data[np.argsort(nu)]
-    R_data = R_data[np.argsort(nr)]
+    # Match directions as well as radii while preserving the empirical residual distribution.
+    R_data = pair_gaussian_residuals(U_data, R_data)
 
     # Normalization stats for inference.
     U_mean = np.mean(U_data, axis=0, keepdims=True)
@@ -594,18 +699,20 @@ elif choice == '3':
         n_iter = 2000
         best_valid = float('inf')
         best_state = None
-        eye3 = torch.eye(3, device=device)
+        target_phys = R_train_n * R_std_t + R_mean_t
+        target_gram = (target_phys.T @ target_phys) / (len(target_phys) * dt)
+        target_val_phys = R_test_n * R_std_t + R_mean_t
+        target_val_gram = (target_val_phys.T @ target_val_phys) / (len(target_val_phys) * dt)
 
         for ep in range(n_iter):
             optimizer.zero_grad()
             pred_n = model(U_train_n)
             pred_phys = pred_n * R_std_t + R_mean_t
 
-            # Supervised residual fit + identity-moment regularization:
-            # E[r^T r] / dt ~ I.
+            # Supervised residual fit + empirical second-moment regularization.
             fit_loss = mse(pred_n, R_train_n)
             gram = (pred_phys.T @ pred_phys) / (pred_phys.shape[0] * dt)
-            id_loss = mse(gram, eye3)
+            id_loss = mse(gram, target_gram)
             loss = fit_loss + lambda_id * id_loss
 
             loss.backward()
@@ -616,7 +723,7 @@ elif choice == '3':
                 pred_phys_val = pred_n_val * R_std_t + R_mean_t
                 fit_val = mse(pred_n_val, R_test_n)
                 gram_val = (pred_phys_val.T @ pred_phys_val) / (pred_phys_val.shape[0] * dt)
-                id_val = mse(gram_val, eye3)
+                id_val = mse(gram_val, target_val_gram)
                 valid_loss = fit_val + lambda_id * id_val
 
             if valid_loss.item() < best_valid:
@@ -911,7 +1018,7 @@ elif choice == '4':
     else:
         print("[INFO] Residual_Network assets not found.")
 
-    # TFDM path prefers the new Residual_Network when available.
+    # Legacy selected path prefers the new Residual_Network when available.
     has_nn = has_residual_nn or has_nn_legacy
 
     # VAE assets
@@ -1115,10 +1222,10 @@ elif choice == '4':
         # Simple noise for comparison (same diffusion scale as ground truth MC)
         simple_noise = np.sqrt(dt) * args.NOISE_LEVEL * (Winc @ SS)
         if stoch_update_nn is not None and not np.isfinite(stoch_update_nn).all():
-            print("[WARN] Non-finite values in FEX+NN stochastic update; fallback to simple noise for this step.")
+            print("[WARN] Non-finite values in FEX+TFDM stochastic update; fallback to simple noise for this step.")
             stoch_update_nn = simple_noise.copy()
         if stoch_update_nn_legacy is not None and not np.isfinite(stoch_update_nn_legacy).all():
-            print("[WARN] Non-finite values in FEX+TFDM stochastic update; fallback to simple noise for this step.")
+            print("[WARN] Non-finite values in FEX+SRAN stochastic update; fallback to simple noise for this step.")
             stoch_update_nn_legacy = simple_noise.copy()
         if stoch_update_vae is not None and not np.isfinite(stoch_update_vae).all():
             print("[WARN] Non-finite values in FEX+VAE stochastic update; fallback to simple noise for this step.")
@@ -1155,16 +1262,16 @@ elif choice == '4':
             print("=" * 50)
         
             if stoch_update_nn_legacy is not None:
-                print(f"FEX+TFDM - Mean: {np.mean(stoch_update_nn_legacy, axis=0)}")
-                print(f"FEX+TFDM - Std:  {np.std(stoch_update_nn_legacy, axis=0)}")
+                print(f"FEX+SRAN - Mean: {np.mean(stoch_update_nn_legacy, axis=0)}")
+                print(f"FEX+SRAN - Std:  {np.std(stoch_update_nn_legacy, axis=0)}")
             else:
-                print("FEX+TFDM - Not available")
+                print("FEX+SRAN - Not available")
 
             if stoch_update_nn is not None:
-                print(f"FEX+NN   - Mean: {np.mean(stoch_update_nn, axis=0)}")
-                print(f"FEX+NN   - Std:  {np.std(stoch_update_nn, axis=0)}")
+                print(f"FEX+TFDM   - Mean: {np.mean(stoch_update_nn, axis=0)}")
+                print(f"FEX+TFDM   - Std:  {np.std(stoch_update_nn, axis=0)}")
             else:
-                print("FEX+NN   - Not available")
+                print("FEX+TFDM   - Not available")
 
             if stoch_update_vae is not None:
                 print(f"FEX+VAE - Mean: {np.mean(stoch_update_vae, axis=0)}")
@@ -1317,7 +1424,7 @@ elif choice == '4':
     # Physical time 0 to TIME_AMOUNT (e.g. 0 to 50)
     Time_record = np.arange(int(TIME_AMOUNT/dt)+1) * dt
     # Mean comparison with both stochastic models:
-    # orange: FEX+TFDM, green: FEX+VAE
+    # orange: FEX+SRAN, green: FEX+VAE
     plot_mean_comparison_tfdm_vae_nn(
         mean_state_record,
         mean_state_single,

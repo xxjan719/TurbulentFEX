@@ -2027,6 +2027,23 @@ def plot_discussion_choice3_composite(
     return None
 
 
+def _shade_training_domain(ax, end=10.0):
+    """Grey band over the timestamp-Gaussian training interval."""
+    ax.axvspan(0.0, float(end), facecolor='0.75', alpha=0.38, zorder=0, linewidth=0)
+
+
+def _training_domain_handle():
+    from matplotlib.patches import Patch
+    return Patch(facecolor='0.75', edgecolor='none', alpha=0.38, label='Training domain')
+
+
+def _matched_gaussian(rollout):
+    """OLS Gaussian that belongs on this stage: plain fit, or the feedback refit."""
+    if rollout.get('feedback'):
+        return rollout.get('gaussian_feedback'), 'OLS + Gaussian + feedback', '#882255', ':'
+    return rollout.get('gaussian_ols'), 'OLS + Gaussian', '#0072B2', '--'
+
+
 def plot_discussion_cov_moments_grid(
     packs,
     save_path,
@@ -2043,6 +2060,14 @@ def plot_discussion_cov_moments_grid(
     """
     from matplotlib.lines import Line2D
 
+    feedback_stage = bool(packs and packs[0].get('feedback', False))
+    method_prefix = 'Feedback-FEX-' if feedback_stage else 'FEX-'
+    labels = {m: method_prefix + m for m in ('TFDM', 'SRAN', 'VAE')}
+    gauss_specs = ((('OLS + Gaussian + feedback', '#882255', ':', 'gaussian_feedback'),)
+                   if feedback_stage else
+                   (('OLS + Gaussian', '#0072B2', '--', 'gaussian_ols'),))
+    available = packs[0].get('feedback_methods')
+    available = set(available) if available is not None else {'TFDM', 'SRAN', 'VAE'}
     nrows = len(packs)
     assert nrows == len(row_labels)
     moment_idx = [(0, 1, 2), (0, 1, 1), (0, 2, 2), (1, 1, 2)]
@@ -2124,30 +2149,53 @@ def plot_discussion_cov_moments_grid(
                 linewidth=2.0,
                 label="Ground Truth",
             )
-            ax.plot(
-                Time_ind,
-                y_tfdm,
-                "-",
-                color=tfdm_color,
-                linewidth=1.6,
-                label="FEX-TFDM",
-            )
-            ax.plot(
-                Time_ind,
-                y_sran,
-                "-",
-                color=sran_color,
-                linewidth=1.6,
-                label="FEX-SRAN",
-            )
-            ax.plot(
-                Time_ind,
-                y_vae,
-                "-",
-                color=vae_color,
-                linewidth=1.6,
-                label="FEX-VAE",
-            )
+            if 'TFDM' in available:
+                ax.plot(
+                    Time_ind,
+                    y_tfdm,
+                    "-",
+                    color=tfdm_color,
+                    linewidth=1.6,
+                    label=labels['TFDM'],
+                )
+            if 'SRAN' in available:
+                ax.plot(
+                    Time_ind,
+                    y_sran,
+                    "-",
+                    color=sran_color,
+                    linewidth=1.6,
+                    label=labels['SRAN'],
+                )
+            if 'VAE' in available:
+                ax.plot(
+                    Time_ind,
+                    y_vae,
+                    "-",
+                    color=vae_color,
+                    linewidth=1.6,
+                    label=labels['VAE'],
+                    zorder=2,
+                )
+            drawn_gauss = None
+            for gauss_label, gauss_color, gauss_style, gauss_key in gauss_specs:
+                gauss = pack.get(gauss_key)
+                if gauss is None:
+                    continue
+                drawn_gauss = gauss
+                gx = np.asarray(gauss['Time_ind'], dtype=float).ravel()
+                if col == 0:
+                    gm = np.asarray(gauss['mean'], dtype=float)
+                    gy = np.sqrt(np.sum(gm * gm, axis=0))
+                elif col < 4:
+                    gy = np.asarray(gauss['cov'][col - 1, col - 1, :], dtype=float)
+                else:
+                    gi, gj, gk = moment_idx[col - 4]
+                    gy = np.asarray(gauss['moment3'][gi, gj, gk, :], dtype=float)
+                ax.plot(gx, gy, gauss_style, color=gauss_color, linewidth=1.6,
+                        label=gauss_label, zorder=3)
+            domain_end = float(np.asarray(drawn_gauss['Time_ind'])[-1]) if drawn_gauss is not None else 10.0
+            _shade_training_domain(ax, domain_end)
 
             if row == 0:
                 ax.set_title(col_labels[col], fontsize=title_fs)
@@ -2160,14 +2208,20 @@ def plot_discussion_cov_moments_grid(
 
     handles = [
         Line2D([0], [0], color=gt_color, lw=2.5, linestyle="-", label="Ground Truth"),
-        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="-", label="FEX-TFDM"),
-        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="-", label="FEX-SRAN"),
-        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="-", label="FEX-VAE"),
+        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="-", label=labels['TFDM']),
+        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="-", label=labels['SRAN']),
+        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="-", label=labels['VAE']),
     ]
+    handles = [h for h in handles if h.get_label() == 'Ground Truth' or
+               h.get_label() in {labels[m] for m in available}]
+    for gauss_label, gauss_color, gauss_style, gauss_key in gauss_specs:
+        if any(pack.get(gauss_key) is not None for pack in packs):
+            handles.append(Line2D([0], [0], color=gauss_color, lw=2.5, linestyle=gauss_style, label=gauss_label))
+    handles.append(_training_domain_handle())
     fig.legend(
         handles=handles,
         loc="upper center",
-        ncol=4,
+        ncol=len(handles),
         fontsize=fs,
         frameon=False,
         bbox_to_anchor=(0.5, 1.02),
@@ -2255,6 +2309,195 @@ def run_discussion_choice4_triad_grid(
     plot_discussion_choice4_triad_grid(packs, save_path=save_pdf, fs=fs)
 
 
+def plot_one_row_feed_step_comparison(pack, gaussian, methods, mode, save_path, case_label='Equipartition', stage='feedback'):
+    """One row of original Stage II (FEX-*) or feedback Stage II (Feedback-FEX-*)."""
+    from pathlib import Path
+    from matplotlib.lines import Line2D
+    p = pack
+    feedback = stage == 'feedback'
+    indices = [(0, 1, 2), (0, 1, 1), (0, 2, 2), (1, 1, 2)]
+
+    def traces(mean, cov, moment):
+        return np.stack([np.linalg.norm(mean.astype(float), axis=0),
+                         *[cov[i, i] for i in range(3)],
+                         *[moment[i] for i in indices]])
+
+    time = p['Time_ind']
+    gt = traces(p['mean_gt'], p['cov_gt'], p['moment3_gt'])
+    series = [('Ground truth', time, gt, 'black', '-')]
+    colors = {'TFDM': '#ff7f0e', 'SRAN': '#e377c2', 'VAE': '#2ca02c'}
+    prefix = 'Feedback-FEX-' if feedback else 'FEX-'
+    for method in methods:
+        key = method.lower()
+        series.append((f'{prefix}{method}', time,
+                       traces(p[f'mean_pred_{key}'], p[f'cov_pred_{key}'], p[f'moment3_pred_{key}']),
+                       colors[method], '-'))
+    if feedback:
+        gauss = gaussian['feedback_'+mode]
+        gauss_label, gauss_color, gauss_style = 'OLS + Gaussian + feedback', '#882255', ':'
+    else:
+        gauss = gaussian['ols_'+mode]
+        gauss_label, gauss_color, gauss_style = 'OLS + Gaussian', '#0072B2', '--'
+    series.append((gauss_label, gauss['Time_ind'],
+                   traces(gauss['mean'], gauss['cov'], gauss['moment3']), gauss_color, gauss_style))
+    assert series[-1][1][-1] <= time[-1]
+    for _, x, y, _, _ in series:
+        assert y.shape == (8, len(x)) and np.isfinite(y).all()
+    titles = [r'$\|\langle u\rangle\|_2$', r'$\mathrm{cov}(u_1,u_1)$', r'$\mathrm{cov}(u_2,u_2)$',
+              r'$\mathrm{cov}(u_3,u_3)$', r'$\langle M_{123}\rangle$', r'$\langle M_{122}\rangle$',
+              r'$\langle M_{133}\rangle$', r'$\langle M_{223}\rangle$']
+    fig, axes = plt.subplots(1, 8, figsize=(36, 6.3), sharex=True)
+    for j, ax in enumerate(axes):
+        for label, x, y, c, ls in series:
+            ax.plot(x, y[j], color=c, ls=ls, lw=2 if label == 'Ground truth' else 1.7, zorder=2)
+        _shade_training_domain(ax, float(series[-1][1][-1]))
+        ax.set_title(titles[j], fontsize=26, pad=12)
+        ax.set_xlabel('Time', fontsize=26)
+        ax.set_xlim(0, time[-1])
+        ax.set_xticks([0, time[-1]/2, time[-1]])
+        ax.tick_params(labelsize=20)
+        ax.grid(True, alpha=.2)
+    fig.legend(handles=[Line2D([], [], color=c, ls=ls, lw=2.5, label=l) for l, _, _, c, ls in series]
+               + [_training_domain_handle()],
+               loc='upper center', ncol=6, fontsize=22, frameon=False,
+               title=case_label, title_fontsize=24)
+    fig.tight_layout(rect=[0, 0, 1, .78], w_pad=1.8)
+    path = Path(save_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, bbox_inches='tight', dpi=220)
+    fig.savefig(path.with_suffix('.png'), bbox_inches='tight', dpi=220)
+    plt.close(fig)
+    print(f'[One-row {stage} comparison] Saved: {path}', flush=True)
+
+
+def plot_equipart_feedback_only(pack, gaussian, methods, mode, save_path):
+    """Feedback neural models and empirical Gaussian with ground-truth reference."""
+    from pathlib import Path
+    from matplotlib.lines import Line2D
+    p = pack
+    g = {group+'__'+key:value for group,fields in gaussian.items() for key,value in fields.items()}
+    indices=[(0,1,2),(0,1,1),(0,2,2),(1,1,2)]
+    def traces(mean,cov,moment):return np.stack([np.linalg.norm(mean.astype(float),axis=0),*[cov[i,i] for i in range(3)],*[moment[i] for i in indices]])
+    time=p['Time_ind'];gt=traces(p['mean_gt'],p['cov_gt'],p['moment3_gt'])
+    series=[('Ground truth',time,gt,'black','-')]
+    for m,c,ls in [('tfdm','#e69f00','-'),('sran','#cc79a7','--'),('vae','#009e73','-.')]:
+     if m.upper() not in methods:continue
+     series.append(('Feedback-FEX-'+m.upper(),time,traces(p['mean_pred_'+m],p['cov_pred_'+m],p['moment3_pred_'+m]),c,ls))
+    gt_gauss=traces(g['gt__mean'],g['gt__cov'],g['gt__moment3'])
+    np.testing.assert_array_equal(gt[:,:len(g['gt__Time_ind'])],gt_gauss)
+    series.append(('Feedback-Gaussian',g['feedback_'+mode+'__Time_ind'],traces(g['feedback_'+mode+'__mean'],g['feedback_'+mode+'__cov'],g['feedback_'+mode+'__moment3']),'#0072b2',':'))
+    assert series[-1][1][-1] <= time[-1]
+    for _,x,y,_,_ in series:assert y.shape==(8,len(x)) and np.isfinite(y).all()
+    titles=[r'$\|\langle u\rangle\|_2$',r'$\mathrm{cov}(u_1,u_1)$',r'$\mathrm{cov}(u_2,u_2)$',r'$\mathrm{cov}(u_3,u_3)$',r'$\langle M_{123}\rangle$',r'$\langle M_{122}\rangle$',r'$\langle M_{133}\rangle$',r'$\langle M_{223}\rangle$']
+    fig,axes=plt.subplots(1,8,figsize=(36,6.3),sharex=True)
+    for j,ax in enumerate(axes):
+     for label,x,y,c,ls in series:ax.plot(x,y[j],color=c,ls=ls,lw=2 if label=='Ground truth' else 1.7,label=label)
+     ax.axvline(series[-1][1][-1],color='0.55',ls=':',lw=1)
+     ax.set_title(titles[j],fontsize=26,pad=12);ax.set_xlabel('Time',fontsize=26)
+     ax.set_xlim(0,time[-1]);ax.set_xticks([0,time[-1]/2,time[-1]]);ax.tick_params(labelsize=20);ax.grid(True,alpha=.2)
+    fig.legend(handles=[Line2D([],[],color=c,ls=ls,lw=2.5,label=l) for l,_,_,c,ls in series],loc='upper center',ncol=5,fontsize=23,frameon=False,
+     title='Equipartition', title_fontsize=25)
+    fig.tight_layout(rect=[0,0,1,.72],w_pad=1.8)
+    path=Path(save_path)
+    fig.savefig(path,bbox_inches='tight',dpi=220);fig.savefig(path.with_suffix('.png'),bbox_inches='tight',dpi=220)
+    # Verify actual plotted lines, including their labels and endpoints.
+    for j,ax in enumerate(axes):
+     for line,(label,x,y,c,ls) in zip(ax.lines,series):
+      assert line.get_label()==label
+      np.testing.assert_array_equal(line.get_xdata(),x);np.testing.assert_array_equal(line.get_ydata(),y[j])
+    plt.close(fig)
+    errors = {}
+    common = len(gaussian['gt']['Time_ind'])
+    for label,x,y,c,ls in series[1:]:
+     delta = y-gt[:,:len(x)]
+     def metrics(d):
+      return dict(mean_norm_RMSE=float(np.sqrt(np.mean(d[0]**2))), covariance_diagonals_RMSE=float(np.sqrt(np.mean(d[1:4]**2))), third_moments_RMSE=float(np.sqrt(np.mean(d[4:]**2))))
+     errors[label] = dict(shared_interval=[0,float(series[-1][1][-1])],shared_interval_errors=metrics(delta[:,:common]))
+     if len(x)>common:errors[label]['later_interval_errors']=metrics(delta[:,common:])
+    print(f'[Feedback-only figure] Saved: {path}',flush=True)
+    return errors
+
+
+def plot_equipart_reviewer_comparison(packs, gaussian, methods, mode, save_path, case_label='Equipartition'):
+    """Eight statistics per neural method, including the two Gaussian controls."""
+    from matplotlib.lines import Line2D
+    selected = ((0,1,2), (0,1,1), (0,2,2), (1,1,2))
+
+    def traces(mean, cov, moment):
+        return np.stack([np.linalg.norm(mean, axis=0), *[cov[i,i] for i in range(3)],
+                         *[moment[index] for index in selected]]).astype(float)
+
+    gt = packs['original']
+    truth = traces(gt['mean_gt'], gt['cov_gt'], gt['moment3_gt'])
+    gaussian_time = gaussian['gt']['Time_ind']
+    gaussian_end = float(gaussian_time[-1])
+    overlap = len(gaussian_time)
+    full_time = gt['Time_ind']
+    end_time = float(full_time[-1])
+    gauss = {label: traces(gaussian[key]['mean'], gaussian[key]['cov'], gaussian[key]['moment3'])
+             for label, key in (('OLS + Gaussian', 'ols_'+mode),
+                                ('OLS + Gaussian + feedback', 'feedback_'+mode))}
+    curves = dict(gauss)
+    for method in methods:
+        for role in ('original', 'feedback'):
+            p, key = packs[role], method.lower()
+            curves[f'{method} {role}'] = traces(p[f'mean_pred_{key}'], p[f'cov_pred_{key}'], p[f'moment3_pred_{key}'])
+    errors = {}
+
+    def metrics(delta):
+        return dict(mean_norm_RMSE=float(np.sqrt(np.mean(delta[0]**2))),
+                    covariance_diagonals_RMSE=float(np.sqrt(np.mean(delta[1:4]**2))),
+                    third_moments_RMSE=float(np.sqrt(np.mean(delta[4:]**2))),
+                    per_panel_RMSE=np.sqrt(np.mean(delta**2, axis=1)).tolist())
+
+    for label, values in curves.items():
+        delta = values-truth[:, :values.shape[1]]
+        errors[label] = dict(shared_interval=[0, gaussian_end], shared_interval_errors=metrics(delta[:, :overlap]),
+                             prediction_end=float(full_time[values.shape[1]-1]))
+        if values.shape[1] > overlap:
+            errors[label]['later_interval'] = [gaussian_end, end_time]
+            errors[label]['later_interval_errors'] = metrics(delta[:, overlap:])
+    titles = [r'$\|\langle u\rangle\|_2$', r'$\mathrm{cov}(u_1,u_1)$',
+              r'$\mathrm{cov}(u_2,u_2)$', r'$\mathrm{cov}(u_3,u_3)$',
+              r'$\langle M_{123}\rangle$', r'$\langle M_{122}\rangle$',
+              r'$\langle M_{133}\rangle$', r'$\langle M_{223}\rangle$']
+    styles = [('Ground truth', 'black', '-'), ('FEX', '#0072B2', '--'),
+              ('Feedback-FEX', '#D55E00', '-'), ('OLS + Gaussian', '#009E73', '--'),
+              ('OLS + Gaussian + feedback', '#CC79A7', ':')]
+    fig, axes = plt.subplots(len(methods), 8, figsize=(32, 4.6*len(methods)), sharex=True, squeeze=False)
+    for row, method in enumerate(methods):
+        series = [truth, curves[f'{method} original'], curves[f'{method} feedback'],
+                  gauss['OLS + Gaussian'], gauss['OLS + Gaussian + feedback']]
+        for col, ax in enumerate(axes[row]):
+            for values, (label, color, linestyle) in zip(series, styles):
+                time = gaussian_time if label.startswith('OLS') else full_time
+                ax.plot(time, values[col], color=color, ls=linestyle, lw=1.35)
+            if gaussian_end < end_time:
+                _shade_training_domain(ax, gaussian_end)
+            if row == 0:
+                ax.set_title(titles[col], fontsize=21)
+            if col == 0:
+                ax.set_ylabel(method, fontsize=23)
+            if row == len(methods)-1:
+                ax.set_xlabel('Time', fontsize=19)
+            ax.set_xlim(0, end_time)
+            ax.set_xticks([0, end_time/2, end_time])
+            ax.tick_params(labelsize=15)
+            ax.grid(alpha=.15)
+    fig.legend(handles=[Line2D([], [], color=c, ls=s, label=label, lw=2) for label, c, s in styles]
+               + [_training_domain_handle()],
+               loc='upper center', ncol=5, fontsize=20, frameon=False,
+               title=case_label,
+               title_fontsize=22)
+    fig.tight_layout(rect=[0, 0, 1, .87])
+    save_path = os.fspath(save_path)
+    fig.savefig(save_path, bbox_inches='tight', dpi=220)
+    fig.savefig(os.path.splitext(save_path)[0]+'.png', bbox_inches='tight', dpi=220)
+    plt.close(fig)
+    print(f'[Reviewer comparison] Figure saved: {save_path}', flush=True)
+    return errors
+
+
 def run_discussion_cov_moments_grid(
     args,
     base_path: str,
@@ -2266,6 +2509,7 @@ def run_discussion_cov_moments_grid(
     save_filename: str,
     fs: int = 28,
     log_label=None,
+    save_dir=None,
 ):
     """
     Run ``rollout_worker`` per regime, then :func:`plot_discussion_cov_moments_grid`.
@@ -2274,16 +2518,79 @@ def run_discussion_cov_moments_grid(
     """
     _saved_pn = args.params_name
     _saved_log = args.LOG_SAVE_PATH
+    feedback = bool(getattr(args, 'DISCUSSION_FEEDBACK', None))
+    if feedback:
+        import config
+        import hashlib
+        from pathlib import Path
+        import torch
+        out_dir = Path(save_dir) if save_dir is not None else Path(base_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
     packs = []
     try:
         for regime in regimes:
             args.params_name = regime
             args.LOG_SAVE_PATH = f"{base_path}/{regime}"
-            packs.append(rollout_worker(plot_composite=False))
+            if feedback:
+                args.LOG_SAVE_PATH = f"{base_path}/{regime}"
+                case_root = (Path(args.DISCUSSION_FEEDBACK_ROOT)/regime
+                             if getattr(args, 'DISCUSSION_FEEDBACK_ROOT', None)
+                             else Path(base_path)/regime/f'noise_{args.NOISE_LEVEL}'/'feedback')
+                files = sorted(case_root.glob('*/stage2_complete.pt'))
+                files += [Path(__file__), Path(__file__).with_name('helper.py'),
+                          Path(__file__).parents[1]/'Example/MC_triad/MC_triad.py']
+                signature = dict(seed=args.SEED, trajectories=args.DISCUSSION_TRAJECTORIES,
+                                 methods=list(getattr(args, 'DISCUSSION_FEEDBACK_METHODS', ('TFDM', 'SRAN', 'VAE'))),
+                                 noise_level=args.NOISE_LEVEL, time_end=getattr(args, 'DISCUSSION_END_TIME', 20.0), dt=0.01,
+                                 noise_matching=getattr(args, 'DISCUSSION_NOISE_MODE', 'calibrated'),
+                                 inputs={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+                cache_tag = (f'{regime}_{args.DISCUSSION_TRAJECTORIES}_t{signature["time_end"]:g}_'
+                             f'{signature["noise_matching"]}_' + '_'.join(signature['methods']))
+                cache_dir = case_root/'figure_cache'
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache = cache_dir/f'{cache_tag}_moments.npz'
+                record_path = cache_dir/f'{cache_tag}_rollout.pt'
+                saved = config.load_record_checkpoint(record_path)
+                if cache.is_file() and saved is not None and saved.get('signature') == signature and saved.get('sha256') == hashlib.sha256(cache.read_bytes()).hexdigest():
+                    with np.load(cache, allow_pickle=False) as data:
+                        pack = {key: data[key] for key in data.files}
+                    print(f'[INFO] Reusing completed feedback rollout: {cache}')
+                else:
+                    case_rollout = cache_dir / (
+                        f"feedback_{args.DISCUSSION_TRAJECTORIES}_t{signature['time_end']:g}_"
+                        f"{signature['noise_matching']}_seed{args.SEED}.npz")
+                    if case_rollout.is_file():
+                        with np.load(case_rollout, allow_pickle=False) as data:
+                            pack = {key: data[key] for key in data.files}
+                        pack['feedback'] = True
+                        pack['feedback_methods'] = np.asarray(signature['methods'])
+                        print(f'[INFO] Reusing case feedback rollout: {case_rollout}')
+                    else:
+                        np.random.seed(args.SEED)
+                        torch.manual_seed(args.SEED)
+                        pack = rollout_worker(plot_composite=False)
+                        arrays = {key: value for key, value in pack.items() if isinstance(value, np.ndarray)}
+                        if not all(np.isfinite(value).all() for value in arrays.values()):
+                            raise ValueError(f'{regime}: nonfinite rollout moments; no figure saved')
+                        np.savez_compressed(cache, **arrays, feedback=True,
+                                            feedback_methods=np.asarray(signature['methods']))
+                        config.save_record_checkpoint(record_path, dict(signature=signature,
+                                                      sha256=hashlib.sha256(cache.read_bytes()).hexdigest()))
+                        config.write_record(cache_dir/f'{cache_tag}_rollout.txt', signature)
+                packs.append(pack)
+                from .helper import gaussian_baseline_for_case
+                ols_gauss, feedback_gauss = gaussian_baseline_for_case(args, f'{base_path}/{regime}')
+                pack['gaussian_feedback'] = feedback_gauss
+                del ols_gauss
+            else:
+                packs.append(rollout_worker(plot_composite=False))
     finally:
         args.params_name = _saved_pn
         args.LOG_SAVE_PATH = _saved_log
-    out_dir = os.path.join(dir_example, model_name, "Results")
+    if save_dir is not None:
+        out_dir = save_dir
+    elif not feedback:
+        out_dir = os.path.join(dir_example, model_name, "Results")
     os.makedirs(out_dir, exist_ok=True)
     save_pdf = os.path.abspath(os.path.join(out_dir, save_filename))
     tag = log_label if log_label is not None else save_filename
@@ -2364,6 +2671,10 @@ def plot_discussion_choice5_high_order_moments_grid(
     tfdm_color = "#ff7f0e"
     sran_color = "#e377c2"
     vae_color = "#2ca02c"
+    feedback_prefix = "Feedback-" if packs and packs[0].get("feedback") else ""
+    label_tfdm = f"{feedback_prefix}FEX-TFDM"
+    label_sran = f"{feedback_prefix}FEX-SRAN"
+    label_vae = f"{feedback_prefix}FEX-VAE"
 
     last_row = nrows - 1
     for row, (axrow, pack, rlabel) in enumerate(zip(axes, packs, row_labels)):
@@ -2409,7 +2720,7 @@ def plot_discussion_choice5_high_order_moments_grid(
                     "-",
                     color=tfdm_color,
                     linewidth=1.6,
-                    label="FEX-TFDM",
+                    label=label_tfdm,
                 )
                 ax.plot(
                     Time_ind,
@@ -2417,7 +2728,7 @@ def plot_discussion_choice5_high_order_moments_grid(
                     "-",
                     color=sran_color,
                     linewidth=1.6,
-                    label="FEX-SRAN",
+                    label=label_sran,
                 )
                 ax.plot(
                     Time_ind,
@@ -2425,8 +2736,22 @@ def plot_discussion_choice5_high_order_moments_grid(
                     "-",
                     color=vae_color,
                     linewidth=1.6,
-                    label="FEX-VAE",
+                    label=label_vae,
+                    zorder=2,
                 )
+                for gauss_label, gauss_color, gauss_style, gauss_key in (
+                        (('OLS + Gaussian + feedback', '#882255', ':', 'gaussian_feedback'),)
+                        if pack.get('feedback') else
+                        (('OLS + Gaussian', '#0072B2', '--', 'gaussian_ols'),)):
+                    gauss = pack.get(gauss_key)
+                    if gauss is None or f'high{order}' not in gauss:
+                        continue
+                    ax.plot(np.asarray(gauss['Time_ind'], dtype=float).ravel(),
+                            np.asarray(gauss[f'high{order}'][k], dtype=float),
+                            gauss_style, color=gauss_color, linewidth=1.6,
+                            label=gauss_label, zorder=3)
+                domain = pack.get('gaussian_feedback' if pack.get('feedback') else 'gaussian_ols')
+                _shade_training_domain(ax, float(np.asarray(domain['Time_ind'])[-1]) if domain is not None else 10.0)
                 if row == 0:
                     ax.set_title(col_labels[col], fontsize=title_fs)
                 if col == 0:
@@ -2460,9 +2785,13 @@ def plot_discussion_choice5_high_order_moments_grid(
 
     handles = [
         Line2D([0], [0], color=gt_color, lw=2.5, linestyle="-", label="Ground Truth"),
-        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="-", label="FEX-TFDM"),
-        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="-", label="FEX-SRAN"),
-        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="-", label="FEX-VAE"),
+        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="-", label=label_tfdm),
+        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="-", label=label_sran),
+        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="-", label=label_vae),
+        Line2D([0], [0], color='#882255' if feedback_prefix else '#0072B2', lw=2.5,
+               linestyle=':' if feedback_prefix else '--',
+               label='OLS + Gaussian + feedback' if feedback_prefix else 'OLS + Gaussian'),
+        _training_domain_handle(),
     ]
     fig.legend(
         handles=handles,
@@ -2474,7 +2803,7 @@ def plot_discussion_choice5_high_order_moments_grid(
         borderaxespad=0.0,
     )
     # Extra left room for regime names (Equipartition, Forward cascade, …) at fs_yaxis.
-    plt.tight_layout(rect=[0.07, 0.02, 1, 0.95])
+    plt.tight_layout(rect=[0.07, 0.02, 1, 0.88])
     for col in range(ncols):
         _apply_xaxis_fontsize(axes[last_row, col])
     for row in range(nrows):
@@ -2535,22 +2864,31 @@ def run_discussion_choice5_high_order_moments_grid(
         for regime in regimes:
             args.params_name = regime
             args.LOG_SAVE_PATH = f"{base_path}/{regime}"
-            packs.append(rollout_worker(plot_composite=False))
+            pack = rollout_worker(plot_composite=False)
+            from .helper import gaussian_baseline_for_case
+            ols_gauss, feedback_gauss = gaussian_baseline_for_case(args, f"{base_path}/{regime}")
+            if pack.get("feedback"):
+                pack["gaussian_feedback"] = feedback_gauss
+            else:
+                pack["gaussian_ols"] = ols_gauss
+            packs.append(pack)
     finally:
         args.params_name = _saved_pn
         args.LOG_SAVE_PATH = _saved_log
     out_dir = os.path.join(dir_example, model_name, "Results")
     os.makedirs(out_dir, exist_ok=True)
 
+    origin_stage = not (packs and packs[0].get("feedback"))
+    name_tag = "_origin_stage2" if origin_stage else ""
     halves = (
         (
             ((4, MOMENT_4_INDICES), (5, MOMENT_5_INDICES)),
-            "discussion_choice5_high_order_moments_order45_5x8_grid.pdf",
+            f"discussion_choice5_high_order_moments_order45{name_tag}_5x8_grid.pdf",
             "discussion choice 5 high-order moments 5×8 orders 4–5",
         ),
         (
             ((6, MOMENT_6_INDICES), (7, MOMENT_7_INDICES)),
-            "discussion_choice5_high_order_moments_order67_5x8_grid.pdf",
+            f"discussion_choice5_high_order_moments_order67{name_tag}_5x8_grid.pdf",
             "discussion choice 5 high-order moments 5×8 orders 6–7",
         ),
     )
@@ -2811,15 +3149,15 @@ def plot_probability_distributions(u_all, u_pred, Time_record, save_path=None, t
 
 
 def plot_mean_comparison_tfdm_vae_nn(mean_state_record, mean_state_nn, mean_state_tfdm, mean_state_vae, Time_record, save_path=None):
-    """Plot mean components with Ground Truth / FEX+NN / FEX+TFDM / FEX+VAE."""
+    """Plot mean components with Ground Truth / FEX+TFDM / FEX+SRAN / FEX+VAE."""
     fig, axs = plt.subplots(3, 1, figsize=(12, 15), sharex=True)
     for i in range(3):
         axs[i].plot(Time_record, mean_state_record[i], linestyle=':', color='black', linewidth=3,
                     label=fr'Ground Truth $\langle u_{i+1} \rangle$')
         axs[i].plot(Time_record, mean_state_nn[i], linestyle='-', color='pink', linewidth=2.5,
-                    label=fr'Prediction - FEX+NN $\langle u_{i+1} \rangle$')
-        axs[i].plot(Time_record, mean_state_tfdm[i], linestyle='-', color='orange', linewidth=2.5,
                     label=fr'Prediction - FEX+TFDM $\langle u_{i+1} \rangle$')
+        axs[i].plot(Time_record, mean_state_tfdm[i], linestyle='-', color='orange', linewidth=2.5,
+                    label=fr'Prediction - FEX+SRAN $\langle u_{i+1} \rangle$')
         axs[i].plot(Time_record, mean_state_vae[i], linestyle='-', color='green', linewidth=2.5,
                     label=fr'Prediction - FEX+VAE $\langle u_{i+1} \rangle$')
         axs[i].set_ylabel(fr'Mean $u_{i+1}$', fontsize=15)
@@ -2828,7 +3166,7 @@ def plot_mean_comparison_tfdm_vae_nn(mean_state_record, mean_state_nn, mean_stat
         axs[i].tick_params(axis='both', labelsize=12)
     axs[2].set_xlabel('Time', fontsize=15)
     plt.tight_layout()
-    plt.suptitle('Mean Values: FEX+NN / FEX+TFDM / FEX+VAE', fontsize=20, y=1.02)
+    plt.suptitle('Mean Values: FEX+TFDM / FEX+SRAN / FEX+VAE', fontsize=20, y=1.02)
     plt.subplots_adjust(top=0.9)
     if save_path:
         plt.savefig(os.path.join(save_path, 'mean_components_over_time.pdf'), dpi=300, bbox_inches='tight')
@@ -2841,15 +3179,15 @@ def plot_covariance_comparison_tfdm_vae_nn(cov_state_record, cov_state_nn, cov_s
     for i in range(3):
         for j in range(3):
             axs[i, j].plot(Time_record, cov_state_record[i, j], linestyle=':', color='black', linewidth=2, label='Ground Truth')
-            axs[i, j].plot(Time_record, cov_state_nn[i, j], linestyle='-', color='pink', linewidth=2, label='FEX+NN')
-            axs[i, j].plot(Time_record, cov_state_tfdm[i, j], linestyle='-', color='orange', linewidth=2, label='FEX+TFDM')
+            axs[i, j].plot(Time_record, cov_state_nn[i, j], linestyle='-', color='pink', linewidth=2, label='FEX+TFDM')
+            axs[i, j].plot(Time_record, cov_state_tfdm[i, j], linestyle='-', color='orange', linewidth=2, label='FEX+SRAN')
             axs[i, j].plot(Time_record, cov_state_vae[i, j], linestyle='-', color='green', linewidth=2, label='FEX+VAE')
             axs[i, j].set_title(f'Cov(u{i+1}, u{j+1})', fontsize=12)
             axs[i, j].set_xlabel('Time', fontsize=10)
             axs[i, j].set_ylabel('Covariance', fontsize=10)
             axs[i, j].legend(frameon=False, fontsize=8)
     plt.tight_layout()
-    plt.suptitle('Covariance Comparison: FEX+NN / FEX+TFDM / FEX+VAE', fontsize=16, y=1.02)
+    plt.suptitle('Covariance Comparison: FEX+TFDM / FEX+SRAN / FEX+VAE', fontsize=16, y=1.02)
     plt.subplots_adjust(top=0.9)
     if save_path:
         plt.savefig(os.path.join(save_path, 'covariance_comparison.pdf'), dpi=300, bbox_inches='tight')
@@ -2863,15 +3201,15 @@ def plot_energy_comparison_tfdm_vae_nn(Energy_MC_all, Energy_MC_nn, Energy_MC_tf
     for idx, label in enumerate(energy_labels):
         ax = axs[idx // 2, idx % 2]
         ax.plot(Time_record, Energy_MC_all[idx], color='black', linestyle=':', linewidth=2, label=f'{label} (Truth)')
-        ax.plot(Time_record, Energy_MC_nn[idx], color='pink', linewidth=2, label=f'{label} (FEX+NN)')
-        ax.plot(Time_record, Energy_MC_tfdm[idx], color='orange', linewidth=2, label=f'{label} (FEX+TFDM)')
+        ax.plot(Time_record, Energy_MC_nn[idx], color='pink', linewidth=2, label=f'{label} (FEX+TFDM)')
+        ax.plot(Time_record, Energy_MC_tfdm[idx], color='orange', linewidth=2, label=f'{label} (FEX+SRAN)')
         ax.plot(Time_record, Energy_MC_vae[idx], color='green', linewidth=2, label=f'{label} (FEX+VAE)')
         ax.set_title(label)
         ax.set_xlabel('Time')
         ax.set_ylabel('Energy')
         ax.legend(frameon=False)
     plt.tight_layout()
-    plt.suptitle('Energy Comparison: FEX+NN / FEX+TFDM / FEX+VAE', fontsize=16, y=1.02)
+    plt.suptitle('Energy Comparison: FEX+TFDM / FEX+SRAN / FEX+VAE', fontsize=16, y=1.02)
     plt.subplots_adjust(top=0.9)
     if save_path:
         plt.savefig(os.path.join(save_path, 'energy_comparison.pdf'), dpi=300, bbox_inches='tight')
@@ -2885,15 +3223,15 @@ def plot_third_order_moments_tfdm_vae_nn(moment3_state_record, moment3_state_nn,
     moment_labels = [r'$\langle M_{123} \rangle$', r'$\langle M_{122} \rangle$', r'$\langle M_{133} \rangle$', r'$\langle M_{223} \rangle$']
     for idx, (i, j, k) in enumerate(moment_indices):
         axs[idx].plot(Time_record, moment3_state_record[i, j, k, :], linestyle=':', color='black', linewidth=3, label=f'Ground Truth {moment_labels[idx]}')
-        axs[idx].plot(Time_record, moment3_state_nn[i, j, k, :], linestyle='-', color='pink', linewidth=2.5, label=f'FEX+NN {moment_labels[idx]}')
-        axs[idx].plot(Time_record, moment3_state_tfdm[i, j, k, :], linestyle='-', color='orange', linewidth=2.5, label=f'FEX+TFDM {moment_labels[idx]}')
+        axs[idx].plot(Time_record, moment3_state_nn[i, j, k, :], linestyle='-', color='pink', linewidth=2.5, label=f'FEX+TFDM {moment_labels[idx]}')
+        axs[idx].plot(Time_record, moment3_state_tfdm[i, j, k, :], linestyle='-', color='orange', linewidth=2.5, label=f'FEX+SRAN {moment_labels[idx]}')
         axs[idx].plot(Time_record, moment3_state_vae[i, j, k, :], linestyle='-', color='green', linewidth=2.5, label=f'FEX+VAE {moment_labels[idx]}')
         axs[idx].set_ylabel('3rd Moment', fontsize=15)
         axs[idx].set_title(moment_labels[idx], fontsize=18)
         axs[idx].legend(loc='upper right', frameon=False, fontsize=11)
     axs[3].set_xlabel('Time', fontsize=15)
     plt.tight_layout()
-    plt.suptitle('Third-Order Moments: FEX+NN / FEX+TFDM / FEX+VAE', fontsize=20, y=1.02)
+    plt.suptitle('Third-Order Moments: FEX+TFDM / FEX+SRAN / FEX+VAE', fontsize=20, y=1.02)
     plt.subplots_adjust(top=0.95)
     if save_path:
         plt.savefig(os.path.join(save_path, 'third_order_moments_over_time.pdf'), dpi=300, bbox_inches='tight')
@@ -2911,7 +3249,7 @@ def plot_high_order_moments_tfdm_vae_nn(
     index_tuples,
     save_path=None,
     *,
-    single_method_label: str = "FEX+NN",
+    single_method_label: str = "FEX+TFDM",
     show_figure: bool = True,
     figure_filename: str | None = None,
 ):
@@ -2919,7 +3257,7 @@ def plot_high_order_moments_tfdm_vae_nn(
     Plot four selected central moments of given ``order`` (each row is one multi-index), same layout as
     ``plot_third_order_moments_tfdm_vae_nn``. ``moment_*`` arrays have shape (4, n_time).
 
-    ``single_method_label`` names the pink curve (FEX+NN in training scripts, FEX-SRAN in ``discussion_test``).
+    ``single_method_label`` names the pink curve (FEX+TFDM in training scripts, FEX-TFDM in ``discussion_test``).
     If ``figure_filename`` is set, it is used as the PDF name under ``save_path`` instead of the default
     ``fourth_order_moments_over_time.pdf``, etc. When ``show_figure`` is False, the figure is closed after save.
     """
@@ -2952,7 +3290,7 @@ def plot_high_order_moments_tfdm_vae_nn(
             linestyle="-",
             color="orange",
             linewidth=2.5,
-            label=f"FEX-TFDM {moment_labels[idx]}",
+            label=f"FEX-SRAN {moment_labels[idx]}",
         )
         axs[idx].plot(
             Time_record,
@@ -2968,7 +3306,7 @@ def plot_high_order_moments_tfdm_vae_nn(
     axs[3].set_xlabel("Time", fontsize=15)
     plt.tight_layout()
     plt.suptitle(
-        f"{order}-Order Moments: {single_method_label} / FEX-TFDM / FEX-VAE",
+        f"{order}-Order Moments: {single_method_label} / FEX-SRAN / FEX-VAE",
         fontsize=20,
         y=1.02,
     )
@@ -3008,8 +3346,8 @@ def plot_probability_distributions_tfdm_vae_nn(u_all, u_pred_nn, u_pred_tfdm, u_
         hc_v, _ = np.histogram(vae[idx], bins=bins, density=True)
         centers = (be[:-1] + be[1:]) / 2
         ax.semilogy(centers, hc_t, 'k:', linewidth=2, label=f'Ground Truth {names[idx]}')
-        ax.semilogy(centers, hc_n, color='pink', linewidth=2, label=f'FEX+NN {names[idx]}')
-        ax.semilogy(centers, hc_f, color='orange', linewidth=2, label=f'FEX+TFDM {names[idx]}')
+        ax.semilogy(centers, hc_n, color='pink', linewidth=2, label=f'FEX+TFDM {names[idx]}')
+        ax.semilogy(centers, hc_f, color='orange', linewidth=2, label=f'FEX+SRAN {names[idx]}')
         ax.semilogy(centers, hc_v, color='green', linewidth=2, label=f'FEX+VAE {names[idx]}')
         ax.legend(frameon=False)
         ax.set_ylabel('Probability Density')
@@ -3018,8 +3356,8 @@ def plot_probability_distributions_tfdm_vae_nn(u_all, u_pred_nn, u_pred_tfdm, u_
     for idx, (a, b) in enumerate(pairs):
         ax = axs[1, idx]
         ax.scatter(truth[a], truth[b], c='blue', s=1, alpha=0.3, label='Ground Truth')
-        ax.scatter(nnv[a], nnv[b], c='pink', s=1, alpha=0.2, label='FEX+NN')
-        ax.scatter(tfdm[a], tfdm[b], c='orange', s=1, alpha=0.2, label='FEX+TFDM')
+        ax.scatter(nnv[a], nnv[b], c='pink', s=1, alpha=0.2, label='FEX+TFDM')
+        ax.scatter(tfdm[a], tfdm[b], c='orange', s=1, alpha=0.2, label='FEX+SRAN')
         ax.scatter(vae[a], vae[b], c='green', s=1, alpha=0.2, label='FEX+VAE')
         ax.legend(frameon=False, fontsize=8)
         ax.set_aspect('equal', adjustable='box')
@@ -3707,6 +4045,10 @@ def plot_discussion_first_moments_5x6(
     eps = 1e-16
     last_row = n_rows - 1
     fs_yaxis_label = max(12, fs - 10)
+    feedback_prefix = "Feedback-" if regime_series and regime_series[0]["rollout"].get("feedback") else ""
+    label_tfdm = f"{feedback_prefix}FEX-TFDM"
+    label_sran = f"{feedback_prefix}FEX-SRAN"
+    label_vae = f"{feedback_prefix}FEX-VAE"
 
     mean_titles = [
         r"$\langle u_1\rangle$",
@@ -3736,6 +4078,7 @@ def plot_discussion_first_moments_5x6(
             out.get("mean_pred_sran", mean_tfdm), dtype=float
         )
         mean_vae = np.asarray(out.get("mean_pred_vae", mean_tfdm), dtype=float)
+        gauss, _gauss_label, gauss_color, gauss_ls = _matched_gaussian(out)
 
         for c in range(3):
             ax = axes[r, c]
@@ -3755,6 +4098,11 @@ def plot_discussion_first_moments_5x6(
             ):
                 m2 = _finite_mask(series)
                 ax.plot(t[m2], series[m2], "--", color=color, linewidth=2.0)
+            if gauss is not None:
+                ax.plot(np.asarray(gauss['Time_ind'], dtype=float).ravel(),
+                        np.asarray(gauss['mean'][c], dtype=float),
+                        gauss_ls, color=gauss_color, linewidth=1.7, zorder=3)
+            _shade_training_domain(ax)
 
             if c == 0:
                 ax.set_ylabel(row_label, fontsize=fs_yaxis_label, labelpad=6)
@@ -3779,6 +4127,12 @@ def plot_discussion_first_moments_5x6(
                 if not np.any(m3):
                     m3 = np.ones_like(log_e, dtype=bool)
                 ax.plot(t[m3], log_e[m3], "--", color=color, linewidth=2.0)
+            if gauss is not None:
+                gx = np.asarray(gauss['Time_ind'], dtype=float).ravel()
+                gy = np.asarray(gauss['mean'][j], dtype=float)
+                gerr = np.log10(np.abs(gy - np.asarray(mean_gt[j], dtype=float)[:len(gx)]) + eps)
+                ax.plot(gx, gerr, gauss_ls, color=gauss_color, linewidth=1.7, zorder=3)
+            _shade_training_domain(ax)
 
             if t.size:
                 ax.set_xlim(left=float(t[0]), right=float(t[-1]))
@@ -3798,35 +4152,18 @@ def plot_discussion_first_moments_5x6(
 
     handles = [
         Line2D([0], [0], color=gt_color, lw=2.5, linestyle="-", label="Ground truth"),
-        Line2D(
-            [0],
-            [0],
-            color=tfdm_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-TFDM",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=sran_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-SRAN",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=vae_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-VAE",
-        ),
+        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="--", label=label_tfdm),
+        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="--", label=label_sran),
+        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="--", label=label_vae),
     ]
+    _g, _glabel, _gcolor, _gls = _matched_gaussian(regime_series[0]["rollout"])
+    if _g is not None:
+        handles.append(Line2D([0], [0], color=_gcolor, lw=2.5, linestyle=_gls, label=_glabel))
+    handles.append(_training_domain_handle())
     fig.legend(
         handles=handles,
         loc="upper center",
-        ncol=4,
+        ncol=len(handles),
         fontsize=fs,
         frameon=True,
         fancybox=True,
@@ -3835,7 +4172,7 @@ def plot_discussion_first_moments_5x6(
         bbox_to_anchor=(0.5, 1.0),
     )
 
-    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    plt.tight_layout(rect=[0, 0, 1, 0.90])
 
     os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
     fig.savefig(save_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
@@ -3889,6 +4226,10 @@ def plot_discussion_energy_modes_5x6(
     eps = 1e-16
     last_row = n_rows - 1
     mode_idx = (1, 2, 3)
+    feedback_prefix = "Feedback-" if regime_series and regime_series[0]["rollout"].get("feedback") else ""
+    label_tfdm = f"{feedback_prefix}FEX-TFDM"
+    label_sran = f"{feedback_prefix}FEX-SRAN"
+    label_vae = f"{feedback_prefix}FEX-VAE"
 
     energy_titles = [
         r"Mode 1 ($u_1$)",
@@ -3916,6 +4257,12 @@ def plot_discussion_energy_modes_5x6(
         e_tfdm = np.asarray(out["energy_pred_tfdm"], dtype=float)
         e_sran = np.asarray(out.get("energy_pred_sran", e_tfdm), dtype=float)
         e_vae = np.asarray(out.get("energy_pred_vae", e_tfdm), dtype=float)
+        gauss, _gauss_label, gauss_color, gauss_ls = _matched_gaussian(out)
+        gauss_energy = None
+        if gauss is not None:
+            gmean = np.asarray(gauss['mean'], dtype=float)
+            gcov = np.asarray(gauss['cov'], dtype=float)
+            gauss_energy = 0.5 * (gmean ** 2 + np.stack([gcov[i, i] for i in range(3)]))
 
         for ci, k in enumerate(mode_idx):
             ax = axes[r, ci]
@@ -3935,6 +4282,10 @@ def plot_discussion_energy_modes_5x6(
             ):
                 m2 = _finite_mask(series)
                 ax.plot(t[m2], series[m2], "--", color=color, linewidth=2.0)
+            if gauss_energy is not None:
+                ax.plot(np.asarray(gauss['Time_ind'], dtype=float).ravel(),
+                        gauss_energy[k - 1], gauss_ls, color=gauss_color, linewidth=1.7, zorder=3)
+            _shade_training_domain(ax)
 
             if ci == 0:
                 ax.set_ylabel(row_label, fontsize=fs_yaxis_label, labelpad=6)
@@ -3963,6 +4314,12 @@ def plot_discussion_energy_modes_5x6(
                 if not np.any(m3):
                     m3 = np.ones_like(log_e, dtype=bool)
                 ax.plot(t_plot[m3], log_e[m3], "--", color=color, linewidth=2.0)
+            if gauss_energy is not None:
+                gx = np.asarray(gauss['Time_ind'], dtype=float).ravel()
+                gerr = np.log10(np.abs(gauss_energy[k - 1] - np.asarray(e_gt[k], dtype=float)[:len(gx)]) + eps)
+                if gx.size > 1:
+                    ax.plot(gx[1:], gerr[1:], gauss_ls, color=gauss_color, linewidth=1.7, zorder=3)
+            _shade_training_domain(ax)
 
             if t.size > 1:
                 ax.set_xlim(left=float(t[1]), right=float(t[-1]))
@@ -3988,35 +4345,18 @@ def plot_discussion_energy_modes_5x6(
 
     handles = [
         Line2D([0], [0], color=gt_color, lw=2.5, linestyle="-", label="Ground truth"),
-        Line2D(
-            [0],
-            [0],
-            color=tfdm_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-TFDM",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=sran_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-SRAN",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=vae_color,
-            lw=2.5,
-            linestyle="--",
-            label="FEX-VAE",
-        ),
+        Line2D([0], [0], color=tfdm_color, lw=2.5, linestyle="--", label=label_tfdm),
+        Line2D([0], [0], color=sran_color, lw=2.5, linestyle="--", label=label_sran),
+        Line2D([0], [0], color=vae_color, lw=2.5, linestyle="--", label=label_vae),
     ]
+    _g, _glabel, _gcolor, _gls = _matched_gaussian(regime_series[0]["rollout"])
+    if _g is not None:
+        handles.append(Line2D([0], [0], color=_gcolor, lw=2.5, linestyle=_gls, label=_glabel))
+    handles.append(_training_domain_handle())
     fig.legend(
         handles=handles,
         loc="upper center",
-        ncol=4,
+        ncol=len(handles),
         fontsize=fs,
         frameon=True,
         fancybox=True,
@@ -4341,6 +4681,7 @@ def plot_state_projections_cases_4x9_scatter_and_gt_density(
     periodic_cascade_yticks: tuple | None = None,
     xaxis_maxn_bins: int | None = None,
     xaxis_numticks: int | None = None,
+    feedback_models: bool = False,
 ):
     """
     4×(3·N) panels: **N** cases × three projection pairs (u1–u2, u2–u3, u1–u3):
@@ -4419,7 +4760,13 @@ def plot_state_projections_cases_4x9_scatter_and_gt_density(
     color_vae = "#2ca02c"
     color_gt = "black"
     row_colors = (color_tfdm, color_sran, color_vae, color_gt)
-    row_method_labels = ("FEX-TFDM", "FEX-SRAN", "FEX-VAE", "Ground truth")
+    method_prefix = "Feedback-" if feedback_models else ""
+    row_method_labels = (
+        f"{method_prefix}FEX-TFDM",
+        f"{method_prefix}FEX-SRAN",
+        f"{method_prefix}FEX-VAE",
+        "Ground truth",
+    )
 
     pairs = [(0, 1), (1, 2), (0, 2)]
     pair_labels = [("u1", "u2"), ("u2", "u3"), ("u1", "u3")]
