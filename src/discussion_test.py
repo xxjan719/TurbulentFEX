@@ -459,7 +459,7 @@ _DISCUSSION3_LABELS = ['Equipartition', 'Forward Cascade', 'Dual Cascade']
 _DISCUSSION3_TRUTHS = [(1.0, -0.6, -0.4), (2.0, -1.0, -1.0), (2.0, -1.0, -1.0)]
 _DISCUSSION3_H = 0.01
 _DISCUSSION3_STEPS = 1000
-_DISCUSSION3_TRAJECTORIES = 400
+_DISCUSSION3_TRAJECTORIES = 300
 _DISCUSSION3_SAMPLES = 10000
 _DISCUSSION3_SEED = 1234
 _discussion3 = {'results': None, 'work': None, 'device': 'cpu'}
@@ -628,22 +628,32 @@ def _discussion3_drop_caches(noise_dir):
 def _discussion3_publish(case, noise, noise_dir, finished):
     destination = _discussion3['results'] / case / f'noise_{noise}'
     destination.mkdir(parents=True, exist_ok=True)
-    analytical = destination / 'final_expressions_after_feedback.txt'
-    closed_form = destination / 'final_expressions_after_feedback_closed_form.txt'
-    if analytical.is_file() and not closed_form.is_file() and not (destination / 'stage2_tfdm_refit.txt').is_file():
-        analytical.replace(closed_form)
-    before = (noise_dir / 'final_expressions_before_feedback.txt').read_text()
-    after = finished.read_text()
+    before = 'stage2-tfdm-refit\n' + (noise_dir / 'final_expressions_before_feedback.txt').read_text()
+    after = 'stage2-tfdm-refit\n' + finished.read_text()
     (destination / 'final_expressions_before_feedback.txt').write_text(before)
     (destination / 'final_expressions_after_feedback.txt').write_text(after)
-    (destination / 'feedback_finished_finite_expression.txt').write_text(
-        'FINITE EXPRESSIONS BEFORE FEEDBACK\n' + '=' * 60 + '\n' + before +
-        '\nFINITE EXPRESSIONS AFTER FEEDBACK\n' + '=' * 60 + '\n' + after)
-    shutil.copy2(noise_dir / 'feedback_tfdm' / 'feedback_report.txt', destination / 'discussion3_stage2_feedback_report.txt')
-    (destination / 'stage2_tfdm_refit.txt').write_text(
-        f'TFDM trained on {_DISCUSSION3_TRAJECTORIES} trajectories at noise {noise}, seed {_DISCUSSION3_SEED}, '
-        f'then coefficients refitted from {_DISCUSSION3_SAMPLES} network samples.\n'
-        f'model: {noise_dir / "second_stage_10000_constant" / "Neural_Network.pth"}\n')
+
+
+def _discussion3_expressions_ready(case, noise):
+    folder = _discussion3['results'] / case / f'noise_{noise}'
+    before = folder / 'final_expressions_before_feedback.txt'
+    after = folder / 'final_expressions_after_feedback.txt'
+    if not before.is_file() or not after.is_file():
+        return False
+    return before.read_text().startswith('stage2-tfdm-refit\n') and after.read_text().startswith('stage2-tfdm-refit\n')
+
+
+def _discussion3_cleanup(case, noise, noise_dir):
+    """Drop generated trajectories, networks, and caches after the expressions are saved."""
+    destination = _discussion3['results'] / case / f'noise_{noise}'
+    for name in ('feedback_finished_finite_expression.txt', 'discussion3_stage2_feedback_report.txt',
+                 'stage2_tfdm_refit.txt', 'final_expressions_after_feedback_closed_form.txt'):
+        extra = destination / name
+        if extra.is_file():
+            extra.unlink()
+    if noise_dir.is_dir():
+        shutil.rmtree(noise_dir)
+        print(f'[cleanup] removed generated data {noise_dir}', flush=True)
 
 
 def _discussion3_train_and_refit(case, noise, expressions):
@@ -672,6 +682,7 @@ def _discussion3_train_and_refit(case, noise, expressions):
     if not finished.is_file():
         raise RuntimeError(f'{case} noise {noise}: feedback refit did not write expressions')
     _discussion3_publish(case, noise, noise_dir, finished)
+    _discussion3_cleanup(case, noise, noise_dir)
     print(f'[done] {case} noise {noise:g}', flush=True)
 
 
@@ -682,8 +693,7 @@ def _discussion3_saved():
             folder = _discussion3['results'] / case / f'noise_{noise}'
             before = folder / 'final_expressions_before_feedback.txt'
             after = folder / 'final_expressions_after_feedback.txt'
-            marker = folder / 'stage2_tfdm_refit.txt'
-            if not before.is_file() or not after.is_file() or not marker.is_file():
+            if not _discussion3_expressions_ready(case, noise):
                 return None
             saved[case][noise] = (
                 [line.split(':', 1)[1].strip() for line in before.read_text().splitlines() if line.startswith('dimension_')],
@@ -738,16 +748,10 @@ def _discussion3_reuse_noise_one(case):
     marker = noise_dir / 'stage2_tfdm_refit.txt'
     if analytical.is_file() and not closed_form.is_file() and not marker.is_file():
         analytical.replace(closed_form)
-    before = before_path.read_text()
-    after = after_path.read_text()
+    before = 'stage2-tfdm-refit\n' + before_path.read_text()
+    after = 'stage2-tfdm-refit\n' + after_path.read_text()
     (noise_dir / 'final_expressions_before_feedback.txt').write_text(before)
     (noise_dir / 'final_expressions_after_feedback.txt').write_text(after)
-    (noise_dir / 'feedback_finished_finite_expression.txt').write_text(
-        'FINITE EXPRESSIONS BEFORE FEEDBACK\n' + '=' * 60 + '\n' + before +
-        '\nFINITE EXPRESSIONS AFTER FEEDBACK\n' + '=' * 60 + '\n' + after)
-    marker.write_text(
-        'Reused the existing noise_1.0 TFDM checkpoint and its feedback expressions. Not retrained.\n'
-        f'model: {model}\nexpressions: {after_path}\n')
     print(f'[skip] {case} noise 1: using the existing TFDM refit', flush=True)
 
 
@@ -756,9 +760,7 @@ def _discussion3_train_one(case, noise):
         _discussion3_reuse_noise_one(case)
         return
     expressions = _discussion3_parse_expressions(_discussion3['results'] / case / 'FINAL_EXPR_1000.txt')
-    marker = _discussion3['results'] / case / f'noise_{noise}' / 'stage2_tfdm_refit.txt'
-    feedback = _discussion3['work'] / case / f'noise_{noise}' / 'feedback_tfdm' / 'final_expressions_feedback.txt'
-    if marker.is_file() and feedback.is_file():
+    if _discussion3_expressions_ready(case, noise):
         print(f'[skip] {case} noise {noise:g} already refitted from TFDM', flush=True)
         return
     _discussion3_train_and_refit(case, noise, _discussion3_expression_at(expressions, noise))
@@ -776,9 +778,7 @@ def _discussion3_refit_where_stage2_exists():
                     waiting.append(f'{case} 1')
                 continue
             noise_dir = _discussion3['work'] / case / f'noise_{noise}'
-            marker = _discussion3['results'] / case / f'noise_{noise}' / 'stage2_tfdm_refit.txt'
-            feedback = noise_dir / 'feedback_tfdm' / 'final_expressions_feedback.txt'
-            if marker.is_file() and feedback.is_file():
+            if _discussion3_expressions_ready(case, noise):
                 continue
             if not _discussion3_model_ready(noise_dir):
                 waiting.append(f'{case} {noise:g}')
