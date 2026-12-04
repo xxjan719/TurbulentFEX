@@ -460,7 +460,8 @@ def find_nearest_neighbors(distances, short_size):
 def get_coefficients(load_dir: str = "",
                      model_name:str = "equipart",
                      noise_levels: list = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8,2.0],
-                     DEVICE: str = "cpu")->dict:
+                     DEVICE: str = "cpu",
+                     results_dir: str = None)->dict:
     """
     Extract coefficients from FINAL_EXPR.txt file.
     
@@ -468,13 +469,16 @@ def get_coefficients(load_dir: str = "",
         load_dir (str): Directory to load the coefficients
         noise_levels (list): List of noise levels to process
         DEVICE (str): Device type for path construction
+        results_dir (str): Explicit Results directory. When set, this replaces the CPU/GPU path.
     """
     import re
     
     print(f"DEBUG: get_coefficients called with load_dir='{load_dir}', DEVICE='{DEVICE}'")
     
     # Define path to FINAL_EXPR.txt (preferred) or FINAL_EXPR_1000.txt (fallback, e.g. equipart)
-    if str(DEVICE) == "cuda:0":
+    if results_dir:
+        base_dir = os.path.join(results_dir, model_name)
+    elif str(DEVICE) == "cuda:0":
         base_dir = os.path.join(load_dir, "Results", "Results1", "Results", model_name)
     else:
         base_dir = os.path.join(load_dir, "Results", model_name)
@@ -1166,7 +1170,7 @@ def gaussian_baseline_for_case(args, case_dir):
 def discussion_choice5_rollout(args, device, plot_composite=True):
     """Discussion choice 5: MC rollout (independent t≤20, dependent t≤10) and optional composite PDF."""
     import config
-    from Example.MC_triad.MC_triad import params_init, MC_triad_initial_value
+    from Example.MC_triad.MC_triad import params_init, MC_triad_initial_value, nonlinear_triad_drift
     from .FEX import FEX_model_learned
     from .FEX_with_force import FEX_with_force_model_learned
     from .ODEParser import FN_Net, simple_step_update, FN_multi_update
@@ -1193,9 +1197,9 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         print("=" * 60)
 
     m0,var0 = MC_triad_initial_value()
-    params = params_init(args.params_name)
+    params = params_init(args.params_name, perturb_epsilon=float(getattr(args, 'PERTURB_EPSILON', 0.2)))
     # Choose the correct model based on params_name
-    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade']:
+    if args.params_name in ['equipart', 'cascade', 'dual_cascade', 'random_cascade', 'perturbed_cascade']:
         FEX_model_check = FEX_model_learned
     elif args.params_name in ['periodic_cascade', 'random_cascade_deterministic']:
         FEX_model_check = FEX_with_force_model_learned
@@ -1459,6 +1463,13 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     if getattr(args, 'DISCUSSION_RESULTS_ROOT', None):
         model_PATH = os.path.join(args.DISCUSSION_RESULTS_ROOT, args.params_name)
         dep_root = model_PATH
+    if args.params_name == 'perturbed_cascade':
+        case = config.case_directory(
+            config.DIR_TRIAD, args.params_name, dev_str,
+            getattr(args, 'PERTURB_EPSILON', 0.2), args.SEED,
+        )
+        model_PATH = str(case)
+        dep_root = model_PATH
 
     # Allow discussion scripts to override which RESIDUAL_SAMPLES value is
     # used for locating trained checkpoints on disk (folders are named
@@ -1473,7 +1484,11 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
     )
     noise_str = f"noise_{args.NOISE_LEVEL}"
     if feedback:
-        if getattr(args, 'DISCUSSION_FEEDBACK_ROOT', None):
+        if args.params_name == 'perturbed_cascade':
+            case = Path(model_PATH)
+            feedback_case = case.parent / 'feedback_round_1' / case.name
+            method_roots = {method: feedback_case for method in method_drifts}
+        elif getattr(args, 'DISCUSSION_FEEDBACK_ROOT', None):
             method_roots = {method: Path(args.DISCUSSION_FEEDBACK_ROOT)/args.params_name/method
                             for method in method_drifts}
         else:
@@ -1616,9 +1631,9 @@ def discussion_choice5_rollout(args, device, plot_composite=True):
         # Ground truth: Heun drift + diffusion (same as choice 4 in 2stage_stochastic_time_independent.py)
         tm_row = np.asarray(tmM[idx - 1, :], dtype=np.float64)
         cs = np.asarray(current_state, dtype=np.float64)
-        k1 = (L64 @ cs.T).T - cs @ G64 + Buu(B64, cs, cs) + ones_mc * tm_row
+        k1 = (L64 @ cs.T).T - cs @ G64 + nonlinear_triad_drift(params, cs) + ones_mc * tm_row
         u1 = cs + dt64 * k1
-        k2 = (L64 @ u1.T).T - u1 @ G64 + Buu(B64, u1, u1) + ones_mc * tm_row
+        k2 = (L64 @ u1.T).T - u1 @ G64 + nonlinear_triad_drift(params, u1) + ones_mc * tm_row
         next_det = cs + dt64 * (k1 + k2) / 2.0
         SS_nd = np.asarray(
             params["SS"] + tmS[idx - 1] ** 2 * (params["SSt"] - params["SS"]),

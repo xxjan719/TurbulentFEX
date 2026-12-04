@@ -777,6 +777,122 @@ def plot_cross_term_vs_noise(coeff,
     plt.show()
 
 
+def plot_cross_term_vs_noise_before_after(before,
+                                          after,
+                                          noise_levels,
+                                          save_path,
+                                          panel_labels=None,
+                                          ground_truths_list=None,
+                                          row_labels=None):
+    """Discussion 3 comparison: row 1 is the Stage-I expression, row 2 the refitted coefficients.
+
+    ``before`` and ``after`` are each a list of three coefficient dicts
+    (equipartition, forward cascade, dual cascade), in the layout used by
+    ``plot_cross_term_vs_noise``.
+    """
+    if panel_labels is None:
+        panel_labels = ['Equipartition', 'Forward Cascade', 'Dual Cascade']
+    if row_labels is None:
+        row_labels = ['Before feedback', 'After feedback']
+    if ground_truths_list is None:
+        ground_truths_list = [
+            (1.0, -0.6, -0.4),
+            (2.0, -1.0, -1.0),
+            (2.0, -1.0, -1.0),
+        ]
+    rows = [list(before), list(after)]
+    if any(len(row) != 3 for row in rows):
+        raise ValueError('before and after must each contain 3 coefficient dicts')
+
+    term_names = {'dim_1': 'x2x3', 'dim_2': 'x1x3', 'dim_3': 'x1x2'}
+    styles = {
+        'dim_1': {'color': '#1f77b4', 'marker': 'o'},
+        'dim_2': {'color': '#ff7f0e', 'marker': 's'},
+        'dim_3': {'color': '#2ca02c', 'marker': 'D'},
+    }
+    legend_labels = [
+        r'$\log_{10}(|\hat{B}_1-B_1|)$',
+        r'$\log_{10}(|\hat{B}_2-B_2|)$',
+        r'$\log_{10}(|\hat{B}_3-B_3|)$',
+        r'$\log_{10}(|\hat{B}_1+\hat{B}_2+\hat{B}_3|)$',
+    ]
+    label_fs, title_fs, tick_fs, legend_fs = 14, 14, 12, 12
+    # Separate row scales: the refit drives some errors to roundoff, which would
+    # otherwise flatten the Stage-I row. Displayed values stop at 1e-8.
+    fig, axes = plt.subplots(2, 3, figsize=(12, 7.2), sharex=True, sharey='row')
+    legend_handles = []
+    row_logs = [[], []]
+    display_floor = -8.0
+
+    def _series(coeff, dim_key, truth):
+        term = term_names[dim_key]
+        values = coeff.get(dim_key, {}).get(term, [])
+        if values is None or len(values) == 0:
+            return None, None
+        x = np.asarray(noise_levels[:len(values)], float)
+        err = np.maximum(np.abs(np.asarray(values, float) - truth), 1e-16)
+        return x, np.log10(err)
+
+    for r, coeff_list in enumerate(rows):
+        for c, ax in enumerate(axes[r]):
+            coeff = coeff_list[c]
+            gt = dict(zip(['dim_1', 'dim_2', 'dim_3'], ground_truths_list[c]))
+            for dim_key in ['dim_1', 'dim_2', 'dim_3']:
+                x, y = _series(coeff, dim_key, gt[dim_key])
+                if x is None:
+                    continue
+                row_logs[r].append(y)
+                y = np.maximum(y, display_floor)
+                style = styles[dim_key]
+                handle = ax.plot(x, y, linestyle='-', marker=style['marker'], color=style['color'],
+                                 linewidth=2, markersize=5)[0]
+                if r == 0 and c == 0:
+                    legend_handles.append(handle)
+            x2x3 = coeff.get('dim_1', {}).get('x2x3', [])
+            x1x3 = coeff.get('dim_2', {}).get('x1x3', [])
+            x1x2 = coeff.get('dim_3', {}).get('x1x2', [])
+            n_pts = min(len(x2x3), len(x1x3), len(x1x2))
+            if n_pts:
+                summed = np.asarray(x2x3[:n_pts]) + np.asarray(x1x3[:n_pts]) + np.asarray(x1x2[:n_pts])
+                y_sum = np.log10(np.maximum(np.abs(summed), 1e-16))
+                row_logs[r].append(y_sum)
+                y_sum = np.maximum(y_sum, display_floor)
+                handle = ax.plot(noise_levels[:n_pts], y_sum, linestyle='-', marker='^', color='#d62728',
+                                 linewidth=2, markersize=5)[0]
+                if r == 0 and c == 0:
+                    legend_handles.append(handle)
+            if r == 0:
+                ax.set_title(panel_labels[c], fontsize=title_fs)
+            if r == 1:
+                ax.set_xlabel('Noise Level', fontsize=label_fs)
+            if c == 0:
+                ax.set_ylabel(row_labels[r] + '\n' + r'semi-log scale error', fontsize=label_fs)
+            ax.grid(True, which='both', alpha=0.3)
+            ax.tick_params(axis='both', labelsize=tick_fs)
+
+    for r, logs in enumerate(row_logs):
+        if not logs:
+            continue
+        stacked = np.concatenate(logs)
+        shown = np.maximum(stacked, display_floor)
+        lo = max(display_floor - 0.35, float(np.min(shown)) - 0.45)
+        hi = float(np.max(shown)) + 0.45
+        if hi <= lo:
+            hi = lo + 1.0
+        axes[r, 0].set_ylim(lo, hi)
+
+    fig.tight_layout(rect=[0, 0, 1, 0.90])
+    if legend_handles:
+        fig.legend(legend_handles, legend_labels[:len(legend_handles)], loc='upper center',
+                   bbox_to_anchor=(0.5, 1.0), ncol=len(legend_handles), frameon=True, fancybox=True,
+                   fontsize=legend_fs, handlelength=2.0, handletextpad=0.6, columnspacing=1.2)
+    os.makedirs(os.path.dirname(save_path) or '.', exist_ok=True)
+    fig.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"Discussion 3 before/after noise figure saved to {save_path}")
+    plt.close(fig)
+    return fig
+
+
 def plot_cross_term_vs_sample(coeff,
                               sample_sizes: list = None,
                               save_dir: str = "",

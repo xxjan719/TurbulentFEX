@@ -247,6 +247,9 @@ class Config:
         parser.add_argument('--CASE_DIR', type=str, default=None,
                             help='Explicit case directory for isolated Stage-II training/evaluation (optional).')
         parser.add_argument('--DISCUSSION_CHOICE', choices=[str(i) for i in range(1, 11)], default=None)
+        parser.add_argument('--DISCUSSION3_AFTER_STAGE2', choices=['train', 'refit'], default='refit',
+                            help='Discussion 3 keeps the original noise figure, then least-squares refits. '
+                                 'refit uses a saved Stage-II network only; train fits one case and noise first.')
         parser.add_argument('--DISCUSSION_FEEDBACK', choices=['prepare', 'train', 'plot', 'run'], default=None,
                             help='Discussion 4 feedback phase. Default run writes into each case noise folder.')
         parser.add_argument('--DISCUSSION_FEEDBACK_ROOT', type=str, default=None,

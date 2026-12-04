@@ -12,6 +12,7 @@ import hashlib
 from config import DIR_EXAMPLE, create_main_parser
 from utils.plot import (
     plot_cross_term_vs_noise,
+    plot_cross_term_vs_noise_before_after,
     plot_cross_term_vs_sample,
     plot_mean_covariance_grid_ind_dep,
     plot_log10_error_mean_covariance_grid_ind_dep,
@@ -450,6 +451,363 @@ def use_feedback_stage2(selected):
     if not getattr(selected, 'DISCUSSION_CHECKPOINT_SAMPLES', None):
         selected.DISCUSSION_CHECKPOINT_SAMPLES = 10000
 
+
+# Discussion 3 only. Other menu choices do not call these helpers.
+_DISCUSSION3_CASES = ('equipart', 'cascade', 'dual_cascade')
+_DISCUSSION3_NOISE_LEVELS = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0]
+_DISCUSSION3_LABELS = ['Equipartition', 'Forward Cascade', 'Dual Cascade']
+_DISCUSSION3_TRUTHS = [(1.0, -0.6, -0.4), (2.0, -1.0, -1.0), (2.0, -1.0, -1.0)]
+_DISCUSSION3_H = 0.01
+_DISCUSSION3_STEPS = 1000
+_DISCUSSION3_TRAJECTORIES = 400
+_DISCUSSION3_SAMPLES = 10000
+_DISCUSSION3_SEED = 1234
+_discussion3 = {'results': None, 'work': None, 'device': 'cpu'}
+
+
+def _discussion3_law(case):
+    if case == 'equipart':
+        damping = np.diag([0.2, 0.1, 0.1])
+        return dict(
+            L=np.array([[0, 1, -2], [-1, 0, -3], [2, 3, 0]], float),
+            B=np.array([1.0, -0.6, -0.4]),
+            SS=2.5 * np.sqrt(2.0 * damping),
+            force=np.zeros(3),
+            linear=(np.array([[0, 1, -2], [-1, 0, -3], [2, 3, 0]], float).T - damping),
+        )
+    damping = np.diag([1.0, 2.0, 2.0])
+    diffusion = np.diag([np.sqrt(10.0), 0.1, 0.1])
+    if case == 'cascade':
+        linear_operator = np.zeros((3, 3))
+        force = np.zeros(3)
+    elif case == 'dual_cascade':
+        linear_operator = np.array([[0, 0.03, 0.06], [-0.03, 0, -0.09], [-0.06, 0.09, 0]], float)
+        force = np.array([0.0, -1.0, 1.0])
+    else:
+        raise KeyError(case)
+    return dict(
+        L=linear_operator, B=np.array([2.0, -1.0, -1.0]), SS=diffusion, force=force,
+        linear=linear_operator.T - damping,
+    )
+
+
+def _discussion3_use(results, device):
+    root = Path(results).expanduser().resolve()
+    work = root / 'discussion3_stage2'
+    work.mkdir(parents=True, exist_ok=True)
+    _discussion3['results'] = root
+    _discussion3['work'] = work
+    _discussion3['device'] = device
+
+
+def _discussion3_expression_text(lines):
+    body = ''.join(f'dimension_{i}: {expr}\n' for i, expr in enumerate(lines, 1))
+    return 'Final Expressions After Training:\n' + '=' * 50 + '\n' + body
+
+
+def _discussion3_parse_expressions(path):
+    text = Path(path).read_text()
+    found = {}
+    for part in re.split(r'\nNoise\s+', text)[1:]:
+        level = float(re.match(r'([0-9.]+)', part).group(1))
+        exprs = []
+        for dim in (1, 2, 3):
+            match = re.search(rf'dimension_{dim}:\s*(.+)', part)
+            if match is None:
+                raise ValueError(f'{path}: missing dimension_{dim} at noise {level}')
+            exprs.append(match.group(1).strip())
+        found[level] = exprs
+    missing = [level for level in _DISCUSSION3_NOISE_LEVELS if level not in found]
+    if missing:
+        raise ValueError(f'{path}: missing noise levels {missing}')
+    return found
+
+
+def _discussion3_expression_at(expressions, noise):
+    for level, lines in expressions.items():
+        if np.isclose(level, noise):
+            return lines
+    raise KeyError(noise)
+
+
+def _discussion3_cross_coefficients(expressions):
+    import sympy as sp
+    from utils.feedback_refit import XS
+    wanted = (XS[1] * XS[2], XS[0] * XS[2], XS[0] * XS[1])
+    values = []
+    for expr, monomial in zip(expressions, wanted):
+        coefficient = sp.sympify(expr).expand().coeff(monomial)
+        if coefficient.free_symbols:
+            raise ValueError(f'Cross term is not a constant coefficient: {expr}')
+        values.append(float(coefficient))
+    return values
+
+
+def _discussion3_simulate(case, noise):
+    law = _discussion3_law(case)
+    rng = np.random.default_rng(_DISCUSSION3_SEED)
+    pool = max(_DISCUSSION3_TRAJECTORIES + 80, int(_DISCUSSION3_TRAJECTORIES * 1.5))
+    state = rng.normal(np.array([-1.0, 0.5, -0.5]), np.sqrt(np.array([0.52, 0.2, 0.12])), size=(pool, 3))
+    path = np.empty((pool, 3, _DISCUSSION3_STEPS + 1))
+    path[:, :, 0] = state
+    valid = np.ones(pool, dtype=bool)
+    step = np.sqrt(_DISCUSSION3_H)
+    with np.errstate(over='ignore', invalid='ignore'):
+        for index in range(_DISCUSSION3_STEPS):
+            coupling = np.empty_like(state)
+            coupling[:, 0] = law['B'][0] * state[:, 1] * state[:, 2]
+            coupling[:, 1] = law['B'][1] * state[:, 2] * state[:, 0]
+            coupling[:, 2] = law['B'][2] * state[:, 0] * state[:, 1]
+            drift = state @ law['linear'] + coupling + law['force']
+            shock = rng.normal(size=(pool, 3))
+            state = state + _DISCUSSION3_H * drift + step * noise * (shock @ law['SS'])
+            bad = ~np.isfinite(state).all(axis=1)
+            valid[bad] = False
+            state = np.where(np.isfinite(state), state, 0.0)
+            path[:, :, index + 1] = state
+    kept = path[valid]
+    if len(kept) < _DISCUSSION3_TRAJECTORIES:
+        raise FloatingPointError(f'{case} noise {noise}: only {len(kept)} finite trajectories')
+    return kept[:_DISCUSSION3_TRAJECTORIES]
+
+
+def _discussion3_prepare(case, noise, expressions):
+    noise_dir = _discussion3['work'] / case / f'noise_{noise}'
+    deter = noise_dir / 'deter1000'
+    deter.mkdir(parents=True, exist_ok=True)
+    text = _discussion3_expression_text(expressions)
+    for path in (deter / 'final_expressions.txt', noise_dir / 'final_expressions_before_feedback.txt'):
+        if not path.is_file() or path.read_text() != text:
+            path.write_text(text)
+    dataset = noise_dir / f'simulation_results_noise_{noise}.npz'
+    if not dataset.is_file():
+        print(f'[prepare] {case} noise {noise:g}: simulate {_DISCUSSION3_TRAJECTORIES} trajectories', flush=True)
+        np.savez(dataset, dataset=_discussion3_simulate(case, noise))
+    return noise_dir
+
+
+def _discussion3_run(command, log_path):
+    env = os.environ.copy()
+    env.update(MPLBACKEND='Agg', PYTHONUNBUFFERED='1', OMP_NUM_THREADS='4',
+               OPENBLAS_NUM_THREADS='4', MKL_NUM_THREADS='4')
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    print('[RUN] ' + ' '.join(command), flush=True)
+    source = Path(__file__).resolve().parent
+    with log_path.open('a') as log:
+        log.write('\n[RUN] ' + ' '.join(command) + '\n')
+        log.flush()
+        with subprocess.Popen(command, cwd=source, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, bufsize=1) as process:
+            try:
+                for line in process.stdout:
+                    log.write(line)
+                    log.flush()
+                    print(line, end='', flush=True)
+                if process.wait():
+                    raise subprocess.CalledProcessError(process.returncode, command)
+            except BaseException:
+                process.terminate()
+                process.wait()
+                raise
+
+
+def _discussion3_model_ready(noise_dir):
+    model = noise_dir / 'second_stage_10000_constant' / 'Neural_Network.pth'
+    stats = noise_dir / 'second_stage_10000_independent' / 'data_inference.pt'
+    return model.is_file() and stats.is_file()
+
+
+def _discussion3_drop_caches(noise_dir):
+    independent = noise_dir / 'second_stage_10000_independent'
+    for name in ('u_short.npy', 'residuals_short.npy', 'short_indices.npy', 'ODE_partial.npy'):
+        path = independent / name
+        if path.is_file():
+            path.unlink()
+
+
+def _discussion3_publish(case, noise, noise_dir, finished):
+    destination = _discussion3['results'] / case / f'noise_{noise}'
+    destination.mkdir(parents=True, exist_ok=True)
+    analytical = destination / 'final_expressions_after_feedback.txt'
+    closed_form = destination / 'final_expressions_after_feedback_closed_form.txt'
+    if analytical.is_file() and not closed_form.is_file() and not (destination / 'stage2_tfdm_refit.txt').is_file():
+        analytical.replace(closed_form)
+    before = (noise_dir / 'final_expressions_before_feedback.txt').read_text()
+    after = finished.read_text()
+    (destination / 'final_expressions_before_feedback.txt').write_text(before)
+    (destination / 'final_expressions_after_feedback.txt').write_text(after)
+    (destination / 'feedback_finished_finite_expression.txt').write_text(
+        'FINITE EXPRESSIONS BEFORE FEEDBACK\n' + '=' * 60 + '\n' + before +
+        '\nFINITE EXPRESSIONS AFTER FEEDBACK\n' + '=' * 60 + '\n' + after)
+    shutil.copy2(noise_dir / 'feedback_tfdm' / 'feedback_report.txt', destination / 'discussion3_stage2_feedback_report.txt')
+    (destination / 'stage2_tfdm_refit.txt').write_text(
+        f'TFDM trained on {_DISCUSSION3_TRAJECTORIES} trajectories at noise {noise}, seed {_DISCUSSION3_SEED}, '
+        f'then coefficients refitted from {_DISCUSSION3_SAMPLES} network samples.\n'
+        f'model: {noise_dir / "second_stage_10000_constant" / "Neural_Network.pth"}\n')
+
+
+def _discussion3_train_and_refit(case, noise, expressions):
+    noise_dir = _discussion3_prepare(case, noise, expressions)
+    log_path = noise_dir / 'log_stage2_then_refit.txt'
+    source = Path(__file__).resolve().parent
+    if not _discussion3_model_ready(noise_dir):
+        _discussion3_run([sys.executable, '-u', str(source / '2stage_stochastic_time_independent.py'),
+                          '--params_name', case, '--NOISE_LEVEL', str(noise), '--DEVICE', _discussion3['device'],
+                          '--STAGE2_CHOICE', '1', '--SEED', str(_DISCUSSION3_SEED),
+                          '--RESIDUAL_SAMPLES', str(_DISCUSSION3_SAMPLES),
+                          '--CASE_DIR', str(_discussion3['work'] / case)], log_path)
+    if not _discussion3_model_ready(noise_dir):
+        raise RuntimeError(f'{case} noise {noise}: TFDM training did not save the network')
+    _discussion3_drop_caches(noise_dir)
+    feedback_out = noise_dir / 'feedback_tfdm'
+    finished = feedback_out / 'final_expressions_feedback.txt'
+    if not finished.is_file():
+        command = [sys.executable, '-u', str(source / 'feedback.py'),
+                   '--case', case, '--case-dir', str(_discussion3['work'] / case),
+                   '--noise-level', str(noise), '--model', 'TFDM', '--seed', str(_DISCUSSION3_SEED),
+                   '--sample-count', '100000', '--h', '0.01', '--out', str(feedback_out)]
+        if noise == 0.0:
+            command += ['--delta', '1e-4']
+        _discussion3_run(command, log_path)
+    if not finished.is_file():
+        raise RuntimeError(f'{case} noise {noise}: feedback refit did not write expressions')
+    _discussion3_publish(case, noise, noise_dir, finished)
+    print(f'[done] {case} noise {noise:g}', flush=True)
+
+
+def _discussion3_saved():
+    saved = {case: {} for case in _DISCUSSION3_CASES}
+    for case in _DISCUSSION3_CASES:
+        for noise in _DISCUSSION3_NOISE_LEVELS:
+            folder = _discussion3['results'] / case / f'noise_{noise}'
+            before = folder / 'final_expressions_before_feedback.txt'
+            after = folder / 'final_expressions_after_feedback.txt'
+            marker = folder / 'stage2_tfdm_refit.txt'
+            if not before.is_file() or not after.is_file() or not marker.is_file():
+                return None
+            saved[case][noise] = (
+                [line.split(':', 1)[1].strip() for line in before.read_text().splitlines() if line.startswith('dimension_')],
+                [line.split(':', 1)[1].strip() for line in after.read_text().splitlines() if line.startswith('dimension_')],
+            )
+    return saved
+
+
+def _discussion3_plot_when_complete(saved):
+    if not saved:
+        return
+    before_rows, after_rows = [], []
+    stored = {'noise_levels': np.asarray(_DISCUSSION3_NOISE_LEVELS, float)}
+    results = _discussion3['results']
+    for case in _DISCUSSION3_CASES:
+        before = np.asarray([_discussion3_cross_coefficients(saved[case][noise][0]) for noise in _DISCUSSION3_NOISE_LEVELS])
+        after = np.asarray([_discussion3_cross_coefficients(saved[case][noise][1]) for noise in _DISCUSSION3_NOISE_LEVELS])
+        stored[f'before_{case}_x2x3'] = before[:, 0]
+        stored[f'before_{case}_x1x3'] = before[:, 1]
+        stored[f'before_{case}_x1x2'] = before[:, 2]
+        stored[f'after_{case}_x2x3'] = after[:, 0]
+        stored[f'after_{case}_x1x3'] = after[:, 1]
+        stored[f'after_{case}_x1x2'] = after[:, 2]
+        before_rows.append({'dim_1': {'x2x3': before[:, 0].tolist()},
+                            'dim_2': {'x1x3': before[:, 1].tolist()},
+                            'dim_3': {'x1x2': before[:, 2].tolist()}})
+        after_rows.append({'dim_1': {'x2x3': after[:, 0].tolist()},
+                           'dim_2': {'x1x3': after[:, 1].tolist()},
+                           'dim_3': {'x1x2': after[:, 2].tolist()}})
+    np.savez(results / 'discussion3_noise_feedback_coefficients.npz', **stored)
+    for suffix in ('.pdf', '.png'):
+        plot_cross_term_vs_noise_before_after(
+            before_rows, after_rows, _DISCUSSION3_NOISE_LEVELS,
+            str(results / f'discussion_choice3_noise_before_after{suffix}'),
+            panel_labels=_DISCUSSION3_LABELS, ground_truths_list=_DISCUSSION3_TRUTHS)
+    (results / 'discussion3_stage2_refit_complete.txt').write_text(
+        'Each noise level trained TFDM on its own trajectories, then refitted coefficients\n'
+        'with the covariance sampled from that network. Figure: discussion_choice3_noise_before_after.pdf\n')
+    print('[SUCCESS] discussion 3 figure updated from trained Stage-II refits', flush=True)
+
+
+def _discussion3_reuse_noise_one(case):
+    """Noise 1.0 already has a trained TFDM model and its feedback expressions."""
+    noise_dir = _discussion3['results'] / case / 'noise_1.0'
+    before_path = noise_dir / 'deter1000' / 'final_expressions.txt'
+    after_path = noise_dir / 'feedback' / 'TFDM' / 'noise_1.0' / 'deter1000' / 'final_expressions.txt'
+    model = noise_dir / 'second_stage_10000_constant' / 'Neural_Network.pth'
+    if not before_path.is_file() or not after_path.is_file() or not model.is_file():
+        raise FileNotFoundError(f'{case} noise 1.0 is missing the saved TFDM refit')
+    analytical = noise_dir / 'final_expressions_after_feedback.txt'
+    closed_form = noise_dir / 'final_expressions_after_feedback_closed_form.txt'
+    marker = noise_dir / 'stage2_tfdm_refit.txt'
+    if analytical.is_file() and not closed_form.is_file() and not marker.is_file():
+        analytical.replace(closed_form)
+    before = before_path.read_text()
+    after = after_path.read_text()
+    (noise_dir / 'final_expressions_before_feedback.txt').write_text(before)
+    (noise_dir / 'final_expressions_after_feedback.txt').write_text(after)
+    (noise_dir / 'feedback_finished_finite_expression.txt').write_text(
+        'FINITE EXPRESSIONS BEFORE FEEDBACK\n' + '=' * 60 + '\n' + before +
+        '\nFINITE EXPRESSIONS AFTER FEEDBACK\n' + '=' * 60 + '\n' + after)
+    marker.write_text(
+        'Reused the existing noise_1.0 TFDM checkpoint and its feedback expressions. Not retrained.\n'
+        f'model: {model}\nexpressions: {after_path}\n')
+    print(f'[skip] {case} noise 1: using the existing TFDM refit', flush=True)
+
+
+def _discussion3_train_one(case, noise):
+    if np.isclose(noise, 1.0):
+        _discussion3_reuse_noise_one(case)
+        return
+    expressions = _discussion3_parse_expressions(_discussion3['results'] / case / 'FINAL_EXPR_1000.txt')
+    marker = _discussion3['results'] / case / f'noise_{noise}' / 'stage2_tfdm_refit.txt'
+    feedback = _discussion3['work'] / case / f'noise_{noise}' / 'feedback_tfdm' / 'final_expressions_feedback.txt'
+    if marker.is_file() and feedback.is_file():
+        print(f'[skip] {case} noise {noise:g} already refitted from TFDM', flush=True)
+        return
+    _discussion3_train_and_refit(case, noise, _discussion3_expression_at(expressions, noise))
+
+
+def _discussion3_refit_where_stage2_exists():
+    waiting = []
+    for case in _DISCUSSION3_CASES:
+        expressions = None
+        for noise in _DISCUSSION3_NOISE_LEVELS:
+            if np.isclose(noise, 1.0):
+                try:
+                    _discussion3_reuse_noise_one(case)
+                except FileNotFoundError:
+                    waiting.append(f'{case} 1')
+                continue
+            noise_dir = _discussion3['work'] / case / f'noise_{noise}'
+            marker = _discussion3['results'] / case / f'noise_{noise}' / 'stage2_tfdm_refit.txt'
+            feedback = noise_dir / 'feedback_tfdm' / 'final_expressions_feedback.txt'
+            if marker.is_file() and feedback.is_file():
+                continue
+            if not _discussion3_model_ready(noise_dir):
+                waiting.append(f'{case} {noise:g}')
+                continue
+            if expressions is None:
+                expressions = _discussion3_parse_expressions(_discussion3['results'] / case / 'FINAL_EXPR_1000.txt')
+            print(f'[discussion 3] {case} noise {noise:g}: Stage II is trained, least-squares refit', flush=True)
+            _discussion3_train_and_refit(case, noise, _discussion3_expression_at(expressions, noise))
+    if waiting:
+        print('[discussion 3] Least squares waits for Stage II: ' + ', '.join(waiting), flush=True)
+
+
+def discussion3_finish(results, device, mode='refit', case=None, noise=None):
+    """Print of the original Discussion 3 is already done. Least squares follows Stage II."""
+    _discussion3_use(results, device)
+    if mode == 'train':
+        if case not in _DISCUSSION3_CASES or noise is None:
+            raise ValueError('Discussion 3 training needs one equipart, cascade, or dual_cascade noise level')
+        _discussion3_train_one(case, float(noise))
+        for name in _DISCUSSION3_CASES:
+            try:
+                _discussion3_reuse_noise_one(name)
+            except FileNotFoundError as exc:
+                print(f'[discussion 3] {exc}', flush=True)
+    else:
+        _discussion3_refit_where_stage2_exists()
+    _discussion3_plot_when_complete(_discussion3_saved())
+
+
 while True:
     # choice = '1'  # uncomment for debugging
     choice = args.DISCUSSION_CHOICE or input("\nChoose option (1–11): ").strip()
@@ -473,13 +831,13 @@ elif choice == '2':
     print("=" * 60)
     # Get coefficients for all three regimes (equipart, cascade, dual_cascade)
     coefficients_equipart = get_coefficients(
-        load_dir="Example/MC_triad", model_name="equipart", DEVICE=DEVICE
+        load_dir="Example/MC_triad", model_name="equipart", DEVICE=DEVICE, results_dir=base_path
     )
     coefficients_cascade = get_coefficients(
-        load_dir="Example/MC_triad", model_name="cascade", DEVICE=DEVICE
+        load_dir="Example/MC_triad", model_name="cascade", DEVICE=DEVICE, results_dir=base_path
     )
     coefficients_dual_cascade = get_coefficients(
-        load_dir="Example/MC_triad", model_name="dual_cascade", DEVICE=DEVICE
+        load_dir="Example/MC_triad", model_name="dual_cascade", DEVICE=DEVICE, results_dir=base_path
     )
 
     print("\n=== Coefficient Values by Noise Level (equipart) ===")
@@ -500,6 +858,12 @@ elif choice == '2':
         noise_levels=noise_levels,
         save_dir=args.LOG_SAVE_PATH,
         panel_labels=['Equipartition', 'Forward Cascade', 'Dual Cascade'],
+    )
+    # The lines above are the original Discussion 3. Least squares is a later
+    # step and runs only for a noise level whose Stage-II network already exists.
+    discussion3_finish(
+        base_path, str(DEVICE), mode=args.DISCUSSION3_AFTER_STAGE2,
+        case=args.params_name, noise=args.NOISE_LEVEL,
     )
 
     # Optional: plot the original energy-conservation diagnostic
