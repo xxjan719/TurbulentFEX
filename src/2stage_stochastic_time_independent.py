@@ -262,8 +262,15 @@ if choice == '1':
                 return
             array.flush()
             mapped = getattr(array, '_mmap', None)
-            if mapped is not None:
-                os.posix_fadvise(mapped.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            if mapped is None:
+                return
+            # Some Python mmap objects on HPC builds do not expose fileno().
+            fileno = getattr(mapped, 'fileno', None)
+            if callable(fileno):
+                try:
+                    os.posix_fadvise(fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except (AttributeError, OSError, ValueError):
+                    pass
 
         # These two tables are about 5 GB each. On the cluster filesystem a memory
         # map that exceeds the job limit dies with SIGBUS, so keep them on node-local scratch.
