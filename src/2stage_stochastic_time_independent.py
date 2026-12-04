@@ -148,7 +148,7 @@ if choice == '1':
     print("\n[INFO] Training everything in second stage...")
     # Keep the same samples, neighbors and solver steps on a memory-limited Mac.
     # CPU working batches limit memory; every selected ODE target is computed.
-    low_memory_ode = bool(args.CASE_DIR and device.type == 'cpu')
+    low_memory_ode = bool(args.CASE_DIR and (device.type == 'cpu' or os.environ.get('DISCUSSION3_LOW_MEMORY') == '1'))
     
     # Add noise level selection
     print("\n" + "="*60)
