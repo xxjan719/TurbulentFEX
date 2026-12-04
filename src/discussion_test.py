@@ -661,11 +661,26 @@ def _discussion3_train_and_refit(case, noise, expressions):
     log_path = noise_dir / 'log_stage2_then_refit.txt'
     source = Path(__file__).resolve().parent
     if not _discussion3_model_ready(noise_dir):
-        _discussion3_run([sys.executable, '-u', str(source / '2stage_stochastic_time_independent.py'),
-                          '--params_name', case, '--NOISE_LEVEL', str(noise), '--DEVICE', _discussion3['device'],
-                          '--STAGE2_CHOICE', '1', '--SEED', str(_DISCUSSION3_SEED),
-                          '--RESIDUAL_SAMPLES', str(_DISCUSSION3_SAMPLES),
-                          '--CASE_DIR', str(_discussion3['work'] / case)], log_path)
+        command = [sys.executable, '-u', str(source / '2stage_stochastic_time_independent.py'),
+                   '--params_name', case, '--NOISE_LEVEL', str(noise), '--DEVICE', _discussion3['device'],
+                   '--STAGE2_CHOICE', '1', '--SEED', str(_DISCUSSION3_SEED),
+                   '--RESIDUAL_SAMPLES', str(_DISCUSSION3_SAMPLES),
+                   '--CASE_DIR', str(_discussion3['work'] / case)]
+        try:
+            _discussion3_run(command, log_path)
+        except subprocess.CalledProcessError:
+            # Stage-II stores a raw-training signature in CASE_DIR. After code
+            # updates that signature may differ; reset this one noise folder and retry.
+            text = log_path.read_text() if log_path.is_file() else ''
+            stale = 'Raw-training implementation changed; use a fresh CASE_DIR.'
+            if stale not in text:
+                raise
+            print(f'[discussion 3] stale CASE_DIR detected for {case} noise {noise:g}; resetting and retrying', flush=True)
+            if noise_dir.is_dir():
+                shutil.rmtree(noise_dir)
+            noise_dir = _discussion3_prepare(case, noise, expressions)
+            log_path = noise_dir / 'log_stage2_then_refit.txt'
+            _discussion3_run(command, log_path)
     if not _discussion3_model_ready(noise_dir):
         raise RuntimeError(f'{case} noise {noise}: TFDM training did not save the network')
     _discussion3_drop_caches(noise_dir)
