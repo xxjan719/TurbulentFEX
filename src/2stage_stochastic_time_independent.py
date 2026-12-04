@@ -247,7 +247,7 @@ if choice == '1':
                               if low_memory_ode else {})
             indices = process_chunk_faiss_cpu(it_n_index, it_size_utrain, short_size, u_current_train_flat, u_train, train_size,3,
                                               **search_options)
-            print(indices)
+            print(f'[INFO] neighbor index shape {indices.shape} dtype {indices.dtype}')
             #indices = indices.astype(np.uint32)
             #np.save(os.path.join(independent_save_dir, "indices_uint32.npy"), indices)
             #print("[INFO] indices saved:", indices.shape, indices.dtype)
@@ -256,17 +256,34 @@ if choice == '1':
         n_train, k = indices.shape
         u_dim = u_current_train_flat.shape[1]
 
+        def release_memmap_pages(array):
+            """Drop cached pages so an 8 GB job can write the neighbor tables."""
+            if not isinstance(array, np.memmap):
+                return
+            array.flush()
+            mapped = getattr(array, '_mmap', None)
+            if mapped is not None:
+                os.posix_fadvise(mapped.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+        # These two tables are about 5 GB each. On the cluster filesystem a memory
+        # map that exceeds the job limit dies with SIGBUS, so keep them on node-local scratch.
+        memmap_dir = independent_save_dir
+        if low_memory_ode:
+            memmap_dir = os.environ.get('SLURM_TMPDIR') or os.environ.get('TMPDIR') or independent_save_dir
+            os.makedirs(memmap_dir, exist_ok=True)
+            print(f'[INFO] Neighbor tables on scratch: {memmap_dir}')
+
         if residuals_train_flat.ndim == 1:
             z_short = np.empty((n_train, k), dtype=residuals_train_flat.dtype)
         else:
             z_dim = residuals_train_flat.shape[1]
             shape = (n_train, k, z_dim)
-            z_short = (np.lib.format.open_memmap(os.path.join(independent_save_dir, 'residuals_short.npy'),
+            z_short = (np.lib.format.open_memmap(os.path.join(memmap_dir, 'residuals_short.npy'),
                        mode='w+', dtype=residuals_train_flat.dtype, shape=shape)
                        if low_memory_ode else np.empty(shape, dtype=residuals_train_flat.dtype))
 
         shape = (n_train, k, u_dim)
-        u_short = (np.lib.format.open_memmap(os.path.join(independent_save_dir, 'u_short.npy'),
+        u_short = (np.lib.format.open_memmap(os.path.join(memmap_dir, 'u_short.npy'),
                    mode='w+', dtype=u_current_train_flat.dtype, shape=shape)
                    if low_memory_ode else np.empty(shape, dtype=u_current_train_flat.dtype))
 
@@ -282,9 +299,10 @@ if choice == '1':
             u_short[start:end] = u_short_batch
             z_short[start:end] = z_short_batch
 
-            print(f"[INFO] saved batch {start}:{end}, "
-              f"u_short_batch shape is {u_short_batch.shape}, "
-              f"z_short_batch shape is {z_short_batch.shape}")
+            if low_memory_ode and (end % 2000 == 0 or end == n_train):
+                release_memmap_pages(u_short)
+                release_memmap_pages(z_short)
+                print(f'[INFO] saved neighbor rows {end}/{n_train}', flush=True)
 
             del u_short_batch, z_short_batch
 
@@ -338,8 +356,11 @@ if choice == '1':
                 it_ZT =torch.tensor(ZT_Solution[start_indx:end_idx,:],dtype=torch.float32,device=device)
                 it_u0 = torch.tensor(u_train[start_indx:end_idx,:],dtype=torch.float32,device=device)
 
-                u_mini_batch = torch.tensor(u_short[start_indx:end_idx]).to(device)
-                z_mini_batch = torch.tensor(z_short[start_indx:end_idx]).to(device)
+                u_mini_batch = torch.tensor(np.array(u_short[start_indx:end_idx], copy=True)).to(device)
+                z_mini_batch = torch.tensor(np.array(z_short[start_indx:end_idx], copy=True)).to(device)
+                if low_memory_ode:
+                    release_memmap_pages(u_short)
+                    release_memmap_pages(z_short)
                 ODE_Solution[start_indx:end_idx,:] = ODE_solver_chunk(it_ZT,u_mini_batch,z_mini_batch,it_u0,ODEsolver_time_steps).to('cpu').detach().numpy()
                 del u_mini_batch, z_mini_batch
                 if low_memory_ode:
