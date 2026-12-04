@@ -505,10 +505,22 @@ def _discussion3_expression_text(lines):
     return 'Final Expressions After Training:\n' + '=' * 50 + '\n' + body
 
 
+def _discussion3_expression_file(case):
+    """Cascade/dual often keep FINAL_EXPR.txt; equipart keeps FINAL_EXPR_1000.txt."""
+    case_dir = _discussion3['results'] / case
+    for name in ('FINAL_EXPR_1000.txt', 'FINAL_EXPR.txt'):
+        path = case_dir / name
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        f'{case}: need FINAL_EXPR_1000.txt or FINAL_EXPR.txt under {case_dir}')
+
+
 def _discussion3_parse_expressions(path):
     text = Path(path).read_text()
     found = {}
-    for part in re.split(r'\nNoise\s+', text)[1:]:
+    # Accept both "Noise 1.0 ODE" and "NOISE 2.0" headers used across regimes.
+    for part in re.split(r'\n(?:NOISE|Noise)\s+', text)[1:]:
         level = float(re.match(r'([0-9.]+)', part).group(1))
         exprs = []
         for dim in (1, 2, 3):
@@ -774,7 +786,7 @@ def _discussion3_train_one(case, noise):
     if np.isclose(noise, 1.0):
         _discussion3_reuse_noise_one(case)
         return
-    expressions = _discussion3_parse_expressions(_discussion3['results'] / case / 'FINAL_EXPR_1000.txt')
+    expressions = _discussion3_parse_expressions(_discussion3_expression_file(case))
     if _discussion3_expressions_ready(case, noise):
         print(f'[skip] {case} noise {noise:g} already refitted from TFDM', flush=True)
         return
@@ -799,7 +811,7 @@ def _discussion3_refit_where_stage2_exists():
                 waiting.append(f'{case} {noise:g}')
                 continue
             if expressions is None:
-                expressions = _discussion3_parse_expressions(_discussion3['results'] / case / 'FINAL_EXPR_1000.txt')
+                expressions = _discussion3_parse_expressions(_discussion3_expression_file(case))
             print(f'[discussion 3] {case} noise {noise:g}: Stage II is trained, least-squares refit', flush=True)
             _discussion3_train_and_refit(case, noise, _discussion3_expression_at(expressions, noise))
     if waiting:
