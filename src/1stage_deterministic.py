@@ -391,6 +391,9 @@ def run_stage1_batch(settings):
 parser = create_main_parser()
 args = parser.parse_args()
 
+from utils.kdv.dispatch import _dispatch_kdv_if_requested
+_dispatch_kdv_if_requested(args, default_step='stage1')
+
 transcript_path = None
 if args.params_name == 'perturbed_cascade':
     log_device = args.DEVICE if torch.cuda.is_available() and args.DEVICE != 'cpu' else 'cpu'

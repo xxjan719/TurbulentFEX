@@ -35,6 +35,7 @@ class Config:
         self.DIR_EXAMPLE = os.path.join(self.DIR_PROJECT, 'src', 'Example')
         # Example directory structure
         self.DIR_TRIAD = os.path.join(self.DIR_PROJECT, 'src','Example', 'MC_triad')
+        self.DIR_KDV = os.path.join(self.DIR_PROJECT, 'src','Example', 'KdV')
         self.DIR_EQUIPART = os.path.join(self.DIR_TRIAD, 'Results', 'equipart')
         self.DIR_CASCADE = os.path.join(self.DIR_TRIAD, 'Results', 'cascade')
 
@@ -234,12 +235,12 @@ class Config:
         parser = argparse.ArgumentParser(description='QIDIFEX')
         # Example selection
         parser.add_argument('--Model', type=str, 
-                            choices = ['MC_triad'],
+                            choices = ['MC_triad', 'kdv'],
                             default='MC_triad',
                             help = 'Model to use')
         # Case selection
         parser.add_argument('--params_name', type=str, 
-                            choices = ['cascade', 'perturbed_cascade', 'equipart','dual_cascade','periodic_cascade','random_cascade','random_cascade_deterministic'],
+                            choices = ['cascade', 'perturbed_cascade', 'equipart','dual_cascade','periodic_cascade','random_cascade','random_cascade_deterministic', 'kdv'],
                             default='equipart',
                             help='Case to use')
         parser.add_argument('--PERTURB_EPSILON', type=float, default=0.2,
@@ -274,6 +275,10 @@ class Config:
                             help='Monte Carlo paths per regime; default retains RESIDUAL_SAMPLES * 50 for Discussion 4.')
         parser.add_argument('--DISCUSSION_PERIODIC_EXPRESSION', type=str, default=None,
                             help='Optional saved periodic pool expressions to refit instead of the baseline final expression.')
+        parser.add_argument('--KDV_STEP', type=str, default=None,
+                            help='KdV pipeline step when --Model kdv / --params_name kdv (stage1, stage1_second, stage2, stage2_alt, feedback, wsindy, ...).')
+        parser.add_argument('--KDV_ARGS', type=str, default='',
+                            help='Extra argv passed through to the KdV step (shell-split).')
         parser.add_argument('--STAGE2_CHOICE', choices=['1', '2', '3', '4'], default=None,
                             help='Time-independent Stage II: 1=TFDM (ODE targets), 2=VAE, 3=SRAN (direct residual), 4=evaluation; omit for menu.')
         parser.add_argument('--STAGE1_ACTION', choices=['all', 'generate', 'search', 'integrate', 'evaluate', 'self-test'], default=None,

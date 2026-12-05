@@ -28,6 +28,8 @@ from utils.plot import (
     run_discussion_cov_moments_grid,
     plot_discussion_cov_moments_grid,
     run_discussion_choice5_high_order_moments_grid,
+    run_discussion5_fifth_moment_figure,
+    run_discussion_low_order_figures,
 )
 from utils.helper import (
     get_coefficients,
@@ -410,8 +412,8 @@ else:
 device = DEVICE
 if args.DISCUSSION_RESULTS_ROOT:
     base_path = str(Path(args.DISCUSSION_RESULTS_ROOT).expanduser().resolve())
-if args.DISCUSSION_FEEDBACK and args.DISCUSSION_CHOICE not in (None, '3', '5', '6', '7', '8', '9', '10'):
-    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10')
+if args.DISCUSSION_FEEDBACK and args.DISCUSSION_CHOICE not in (None, '3', '5', '6', '7', '8', '9', '10', '12'):
+    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10 and 12')
 if args.LOG_SAVE_PATH is None:
     args.LOG_SAVE_PATH = f'{base_path}/{args.params_name}'
 
@@ -431,8 +433,9 @@ print(
     "(5×8 grid: equipart / Forward cascade / dual_cascade / periodic / random cascade)"
 )
 print(
-    "5. Discussion 5: high-order moments (4th–7th), origin Stage II and feedback Stage II, "
-    "two 5×8 PDFs (orders 4–5 and 6–7)"
+    "5. Discussion 5: fifth-moment recovery, four columns "
+    "(Stage II, then feedback) for two fifth moments; "
+    "triad regimes, perturbed cascade, and KdV-32 low and high modes"
 )
 print("="*60)
 print("SUPPLEMENTARY MATERIAL")
@@ -444,6 +447,10 @@ print("8. State projections 3×6 contours: periodic and random cascade")
 print("9. First moments 5×6")
 print("10. Energy modes 5×6")
 print("11. Sample-size test")
+print(
+    "12. Former Discussion 5: high-order moments (4th–7th), origin Stage II and feedback Stage II, "
+    "two 5×8 PDFs (orders 4–5 and 6–7)"
+)
 
 def use_feedback_stage2(selected):
     """Point a discussion rollout at the saved feedback Stage-II models."""
@@ -843,12 +850,12 @@ def discussion3_finish(results, device, mode='refit', case=None, noise=None):
 while True:
     # choice = '1'  # uncomment for debugging
     choice = args.DISCUSSION_CHOICE or input("\nChoose option (1–11): ").strip()
-    if choice in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]:
+    if choice in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]:
         break
     print("Please enter a number from 1 to 11.")
 
-if args.DISCUSSION_FEEDBACK and choice not in ('3', '5', '6', '7', '8', '9', '10'):
-    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10')
+if args.DISCUSSION_FEEDBACK and choice not in ('3', '5', '6', '7', '8', '9', '10', '12'):
+    parser.error('--DISCUSSION_FEEDBACK applies to Discussion 4, Discussion 5, and supplementary choices 6–10 and 12')
 
 if choice == '1':
     from utils.ablation_table import write_ablation_table
@@ -1042,8 +1049,26 @@ elif choice == '4':
 elif choice == "5":
     print("=" * 60)
     print(
-        "[INFO] Discussion 5: high-order moments (4th–7th), origin Stage II (FEX-TFDM, OLS + Gaussian) "
-        "and feedback Stage II (Feedback-FEX-TFDM, OLS + Gaussian + feedback)."
+        "[INFO] Discussion 5: fourth- and fifth-moment recovery. Columns 1–4 are Stage II and columns 5–8 "
+        "are the feedback step, for two fourth moments and two fifth moments. OLS + Gaussian is the Stage II "
+        "baseline. Rows add perturbed cascade and KdV-32 low and high modes, including SRAN, VAE, and OLS."
+    )
+    print("=" * 60)
+    args.DISCUSSION_TRAJECTORIES = 50000
+    args.DISCUSSION_STORE_TRAJECTORIES = False
+    args.DISCUSSION_END_TIME = getattr(args, "DISCUSSION_END_TIME", 20.0) or 20.0
+    args.DISCUSSION_NOISE_MODE = getattr(args, "DISCUSSION_NOISE_MODE", "calibrated")
+    kdv_npz = os.path.join(DIR_EXAMPLE, "KdV", "Results", "tables", "moments_orders45.npz")
+    save_pdf = os.path.join(base_path, "discussion5_moment_recovery.pdf")
+    run_discussion5_fifth_moment_figure(args, device, base_path, kdv_npz, save_pdf)
+    low_kdv = os.path.join(DIR_EXAMPLE, "KdV", "Results", "tables", "moments_mean_cov.npz")
+    run_discussion_low_order_figures(args, device, base_path, low_kdv)
+
+elif choice == "12":
+    print("=" * 60)
+    print(
+        "[INFO] Supplementary: former Discussion 5, high-order moments (4th–7th), origin Stage II "
+        "(FEX-TFDM, OLS + Gaussian) and feedback Stage II (Feedback-FEX-TFDM, OLS + Gaussian + feedback)."
     )
     print("=" * 60)
     args.DISCUSSION_CHECKPOINT_SAMPLES = 10000

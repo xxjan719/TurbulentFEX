@@ -21,6 +21,7 @@ from config import (record_console, write_record, save_record_checkpoint,
                     load_record_checkpoint, check_perturbed_dataset)
 
 CASES = {
+    'kdv': 'KdV-32',
     'equipart': 'Equipartition',
     'cascade': 'Forward cascade',
     'perturbed_cascade': 'Perturbed forward cascade',
@@ -244,12 +245,18 @@ def parser():
     ap.add_argument('--dataset', type=Path, help='Explicit training dataset used by the baseline Stage-II run')
     ap.add_argument('--resume', action='store_true', help='Reuse completed feedback only when all recorded inputs/settings match')
     ap.add_argument('--dry-run', action='store_true', help='Resolve inputs without loading data or running feedback')
+    ap.add_argument('--kdv-step', default='feedback', help='KdV step when --case kdv (default: feedback)')
+    ap.add_argument('--kdv-args', default='', help='Extra args for KdV step (shell-split), e.g. "gen_samples_stage1.npy cal"')
     return ap
 
 
 def main(argv=None):
     ap = parser()
     args = ap.parse_args(argv)
+    if args.case == 'kdv':
+        import shlex
+        from utils.kdv.run import main as kdv_main
+        raise SystemExit(kdv_main([args.kdv_step, '--', *shlex.split(args.kdv_args)]))
     if (not np.isfinite([args.h, args.diff_scale, args.delta, args.alpha]).all()
             or args.h <= 0 or args.diff_scale <= 0 or args.delta < 0 or not 0 < args.alpha < 1
             or args.sample_count < 2 or args.chunk < 1 or (args.max_traj is not None and args.max_traj < 1)):

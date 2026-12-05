@@ -6,7 +6,7 @@ import sympy as sp
 import torch
 from pathlib import Path
 
-from Example.MC_triad.MC_triad import params_init
+from Example.MC_triad.MC_triad import nonlinear_triad_drift, params_init
 from utils.ODEParser import FN_Net
 from utils.helper import Buu, ResidualVAE, build_tmM_eval
 
@@ -16,6 +16,7 @@ REGIMES = (
     ('Dual cascade', 'dual_cascade'),
     ('Periodic cascade', 'periodic_cascade'),
     ('Random cascade', 'random_cascade_deterministic'),
+    ('Perturbed cascade', 'perturbed_cascade'),
 )
 METHODS = ('TFDM', 'SRAN', 'VAE')
 MOMENT_INDEX = ((0, 1, 2), (0, 1, 1), (0, 2, 2), (1, 1, 2))
@@ -51,7 +52,23 @@ def _evaluate_drift(funcs, states, times):
 def _true_drift(params, states, tm):
     linear = states @ np.asarray(params['L'], dtype=np.float64).T
     damping = states @ np.asarray(params['G'], dtype=np.float64)
-    return linear - damping + Buu(np.asarray(params['B'], dtype=np.float64), states, states) + tm
+    if params.get('perturb_epsilon'):
+        coupling = nonlinear_triad_drift(params, states)
+    else:
+        coupling = Buu(np.asarray(params['B'], dtype=np.float64), states, states)
+    return linear - damping + coupling + tm
+
+
+def _case_noise(base, regime, noise_level):
+    if regime == 'perturbed_cascade':
+        return base / regime / 'epsilon_0.2' / 'seed_1234' / f'noise_{noise_level}'
+    return base / regime / f'noise_{noise_level}'
+
+
+def _feedback_noise(case, regime, method, noise_level):
+    if regime == 'perturbed_cascade':
+        return case.parent.parent / 'feedback_round_1' / 'seed_1234' / case.name
+    return case / 'feedback' / method / f'noise_{noise_level}'
 
 
 def _relative(residual, truth):
@@ -164,7 +181,8 @@ def compute_ablation_table(base_path, noise_level=1.0, seed=1234, device='cpu'):
     device = torch.device(device)
     rows = []
     for label, regime in REGIMES:
-        case = base / regime / f'noise_{noise_level}'
+        case = _case_noise(base, regime, noise_level)
+        checkpoint_samples = 20000 if regime == 'perturbed_cascade' else 10000
         params = params_init(regime)
         truth_rate = (noise_level ** 2) * (params['SS'] @ params['SS'].T)
         with np.load(case / f'simulation_results_noise_{noise_level}.npz') as bundle:
@@ -205,12 +223,12 @@ def compute_ablation_table(base_path, noise_level=1.0, seed=1234, device='cpu'):
         train = slice(0, end + 1)
 
         def neural_row(method, feedback_flag):
-            root = case / 'feedback' / method / f'noise_{noise_level}' if feedback_flag else case
+            root = _feedback_noise(case, regime, method, noise_level) if feedback_flag else case
             kind = {'TFDM': ('Neural_Network.pth', 'data_inference.pt'),
                     'SRAN': ('Residual_Network.pth', 'data_inference_residual.pt'),
                     'VAE': ('ResidualVAE.pth', 'data_inference_vae.pt')}[method]
-            weights = root / 'second_stage_10000_constant' / kind[0]
-            stats = root / 'second_stage_10000_independent' / kind[1]
+            weights = root / f'second_stage_{checkpoint_samples}_constant' / kind[0]
+            stats = root / f'second_stage_{checkpoint_samples}_independent' / kind[1]
             expr = (root / 'deter1000' / 'final_expressions.txt') if feedback_flag else origin_expr
             pack = feedback if feedback_flag else origin
             return dict(regime=label, model=f'FEX-{method}', feedback='on' if feedback_flag else 'off',
@@ -255,7 +273,7 @@ def format_ablation_tables(rows):
 
     sections = [DISCUSSION_TEXT, '']
     sections.append('Relative approximation error (drift, diffusion) on the training states.')
-    sections.append(line(['Model', 'Feedback', *regimes, 'Mean of 5']))
+    sections.append(line(['Model', 'Feedback', *regimes, f'Mean of {len(regimes)}']))
     for model, feedback in order:
         drift, diffusion = [], []
         for regime in regimes:
@@ -271,7 +289,7 @@ def format_ablation_tables(rows):
             ('third', 'Train MSE of M123, M122, M133, M223 on 0–10 s.')):
         sections.append('')
         sections.append(title)
-        sections.append(line(['Model', 'Feedback', *regimes, 'Mean of 5']))
+        sections.append(line(['Model', 'Feedback', *regimes, f'Mean of {len(regimes)}']))
         for model, feedback in order:
             values = [by_key[(regime, model, feedback)]['train_mse'][metric] for regime in regimes]
             sections.append(line([model, feedback, *[f'{value:.3e}' for value in values], f'{_mean(values):.3e}']))

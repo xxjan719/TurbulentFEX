@@ -193,7 +193,7 @@ def triad_noise_params(params_name: str, n_tm_indices: int) -> Dict[str, np.ndar
         ss = req * np.sqrt(2 * g)
         sst = np.zeros((3, 3))
         tm_s = np.zeros(Nt)
-    elif params_name == "cascade":
+    elif params_name in ("cascade", "perturbed_cascade"):
         ss = np.diag([np.sqrt(10), np.sqrt(10 ** (-2)), np.sqrt(10 ** (-2))])
         sst = np.zeros((3, 3))
         tm_s = np.zeros(Nt)
@@ -265,7 +265,9 @@ def triad_truth_params(params_name: str, n_tm_indices: int, dt: float) -> Dict[s
         G = np.diag([0.2, 0.1, 0.1]).astype(float)
         B = np.array([1.0, -0.6, -0.4], dtype=float)
         tmM = np.zeros((n_tm_indices, 3), dtype=float)
-    elif params_name == "cascade":
+    elif params_name in ("cascade", "perturbed_cascade"):
+        # Perturbed cascade keeps the same linear/forcing skeleton; the rational
+        # nonlinear perturbation is not encoded in this quadratic-truth helper.
         L = np.zeros((3, 3), dtype=float)
         G = np.diag([1.0, 2.0, 2.0]).astype(float)
         B = np.array([2.0, -1.0, -1.0], dtype=float)
@@ -500,7 +502,9 @@ def run_wsindy_prediction_plots(params_name: str, args: argparse.Namespace) -> N
     Stochastic noise matches ``MC_triad_direct`` (``SS`` / ``tmS``-modulated diffusion).
     """
     triad_root = Path(args.triad_root) if args.triad_root else None
-    npz = default_npz_path(params_name, args.noise_level, triad_root)
+    npz = default_npz_path(
+        params_name, args.noise_level, triad_root, **_perturbed_path_kwargs(args),
+    )
     if not npz.is_file():
         print(f"[WARN] plot_wsindy: missing {npz}")
         return
@@ -669,6 +673,7 @@ TRIAD_CASES = (
     "periodic_cascade",
     "random_cascade",
     "random_cascade_deterministic",
+    "perturbed_cascade",
 )
 
 
@@ -685,22 +690,41 @@ def default_npz_path(
     params_name: str,
     noise_level: float = 1.0,
     triad_root: Optional[Path | str] = None,
+    *,
+    perturb_epsilon: float = 0.2,
+    seed: int = 1234,
 ) -> Path:
     """Path to ``simulation_results_noise_{level}.npz`` for a triad case."""
     if triad_root is None:
         triad_root = Path(__file__).resolve().parent / "Example" / "MC_triad"
     else:
         triad_root = Path(triad_root)
-    return triad_root / "Results" / params_name / f"noise_{noise_level}" / f"simulation_results_noise_{noise_level}.npz"
+    case_dir = triad_root / "Results" / params_name
+    if params_name == "perturbed_cascade":
+        case_dir = case_dir / f"epsilon_{float(perturb_epsilon):g}" / f"seed_{int(seed)}"
+    return case_dir / f"noise_{noise_level}" / f"simulation_results_noise_{noise_level}.npz"
 
 
 def noise_result_dir(
     params_name: str,
     noise_level: float,
     triad_root: Optional[Path | str] = None,
+    *,
+    perturb_epsilon: float = 0.2,
+    seed: int = 1234,
 ) -> Path:
     """Directory ``.../Results/<case>/noise_<level>/`` (npz and sidecar text files live here)."""
-    return default_npz_path(params_name, noise_level, triad_root).parent
+    return default_npz_path(
+        params_name, noise_level, triad_root,
+        perturb_epsilon=perturb_epsilon, seed=seed,
+    ).parent
+
+
+def _perturbed_path_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+    return {
+        "perturb_epsilon": float(getattr(args, "perturb_epsilon", 0.2)),
+        "seed": int(getattr(args, "seed", 1234)),
+    }
 
 
 def mean_trajectory_from_npz(
@@ -1418,12 +1442,17 @@ def run_case(
     ws_scale_theta: int = 0,
     ws_use_gls: float = 1e-12,
     time_poly_max: int = 0,
+    perturb_epsilon: float = 0.2,
+    seed: int = 1234,
 ) -> Dict[str, Any]:
     """Fit WSINDy (and optionally SINDy) on the ensemble mean; return metrics and models."""
     if params_name not in TRIAD_CASES:
         raise ValueError(f"params_name must be one of {TRIAD_CASES}")
 
-    path = default_npz_path(params_name, noise_level, triad_root)
+    path = default_npz_path(
+        params_name, noise_level, triad_root,
+        perturb_epsilon=perturb_epsilon, seed=seed,
+    )
     if not path.is_file():
         raise FileNotFoundError(f"Missing simulation bundle: {path}")
 
@@ -1513,7 +1542,9 @@ def run_interactive_menu(args: argparse.Namespace) -> None:
 
         triad_root = Path(args.triad_root) if args.triad_root else None
         polys = np.arange(0, args.poly_max + 1)
-        npz = default_npz_path(args.params_name, args.noise_level, triad_root)
+        npz = default_npz_path(
+            args.params_name, args.noise_level, triad_root, **_perturbed_path_kwargs(args),
+        )
         if choice == "1":
             a = argparse.Namespace(**vars(args))
             a.save_wsindy_expressions = False
@@ -1630,9 +1661,10 @@ def run_all_cli(args: argparse.Namespace) -> None:
     triad_root = Path(args.triad_root) if args.triad_root else None
     polys = np.arange(0, args.poly_max + 1) if args.poly_max is not None else None
 
+    path_kwargs = _perturbed_path_kwargs(args)
     for name in cases:
         if getattr(args, "save_wsindy_expressions", False):
-            npz = default_npz_path(name, args.noise_level, triad_root)
+            npz = default_npz_path(name, args.noise_level, triad_root, **path_kwargs)
             out = Path(args.wsindy_expression_out) if getattr(
                 args, "wsindy_expression_out", None
             ) else (npz.parent / "finite_expression_wsindy.txt")
@@ -1657,7 +1689,7 @@ def run_all_cli(args: argparse.Namespace) -> None:
             print(f"[INFO] Wrote WSINDy expressions to {out}")
 
         if getattr(args, "save_wsindy_per_dimension", False):
-            npz = default_npz_path(name, args.noise_level, triad_root)
+            npz = default_npz_path(name, args.noise_level, triad_root, **path_kwargs)
             _, paths = export_wsindy_per_dimension_from_npz(
                 npz,
                 npz.parent,
@@ -1694,6 +1726,7 @@ def run_all_cli(args: argparse.Namespace) -> None:
             ws_scale_theta=args.ws_scale_theta,
             ws_use_gls=args.ws_use_gls,
             time_poly_max=args.time_poly_max,
+            **path_kwargs,
         )
         print_summary(r)
 
@@ -1726,6 +1759,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=_cfg_args.NOISE_LEVEL,
         help="Default matches config --NOISE_LEVEL.",
+    )
+    p.add_argument(
+        "--perturb_epsilon",
+        type=float,
+        default=float(getattr(_cfg_args, "PERTURB_EPSILON", 0.2)),
+        help="Perturbed-cascade epsilon folder (Results/perturbed_cascade/epsilon_<value>/).",
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=int(getattr(_cfg_args, "SEED", 1234)),
+        help="Perturbed-cascade seed folder (seed_<value>).",
     )
     p.add_argument(
         "--triad_root",
@@ -1990,6 +2035,12 @@ def run_equipart_wsindy_fit_plots(
 
 def main(argv: Optional[List[str]] = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    if getattr(args, 'params_name', None) == 'kdv' or getattr(args, 'Model', None) == 'kdv':
+        import shlex
+        from utils.kdv.run import main as kdv_main
+        step = getattr(args, 'KDV_STEP', None) or 'wsindy'
+        extra = shlex.split(getattr(args, 'KDV_ARGS', '') or 'mean')
+        raise SystemExit(kdv_main([step, '--', *extra]))
     if args.batch:
         run_all_cli(args)
     else:

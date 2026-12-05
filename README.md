@@ -14,6 +14,7 @@ The repo also includes a WSINDy comparison workflow for MC-triad datasets (`comp
 - [Install](#install)
 - [Quickstart](#quickstart)
 - [WSINDy workflow](#wsindy-workflow)
+- [KdV-32 example](#kdv-32-example)
 - [Repository layout](#repository-layout)
 - [Dependencies](#dependencies)
 
@@ -172,6 +173,71 @@ Useful flags:
 - `--stoch_paths`, `--plot_seed`, `--stoch_clip_margin` for rollout diagnostics
 - `--no_keep_constant_terms` to drop constant terms in triad-enforced exports
 
+## KdV-32 example
+
+KdV **data/system** lives under `src/Example/KdV/` (like `MC_triad`).
+Pipeline code is under `src/utils/kdv/` and is launched from the **existing** entrypoints with `--Model kdv` (or `--params_name kdv`).
+All artifacts resolve under `src/Example/KdV/Results/` (gitignored).
+
+Stochastic truncated KdV, 16 Fourier modes (32 real states `u = (a1,b1,...,a16,b16)`):
+
+```text
+du = [L u + B(u,u)] dt + sigma dW
+```
+
+Paper setting: `alpha = 1` (`u u_x`), `beta = 0.002` (dispersion), `sigma = 0.05`, no damping/forcing.
+Data: 1000 train / 1000 test trajectories, `h = 0.01`, `T = 10` (1001 time points), RK4 drift + `sigma sqrt(h) xi`,
+equipartition initial data `a_k, b_k ~ N(0, 1/32)`.
+
+### Files in `src/Example/KdV/`
+
+- `kdv.py` — Galerkin-truncated KdV drift
+- `common.py` — simulate / `get_data()` / `Results/` paths
+- `basis.py` — quadratic monomial library for expressions
+- `Results/` — gitignored outputs (`data/`, `models/`, figures, tables, …)
+
+### Generate data
+
+```bash
+cd src
+python -c "from Example.KdV.common import get_data; get_data()"
+```
+
+### Run pipeline via existing scripts
+
+```bash
+cd src
+
+# Stage I search  (forwards to utils.kdv.stage1)
+python 1stage_deterministic.py --Model kdv --params_name kdv \
+  --KDV_ARGS "--trees 60 --iters 10 --sub 20000 --adam 20"
+
+# Stage I second training on pool index 2
+python 1stage_deterministic.py --Model kdv --params_name kdv \
+  --KDV_STEP stage1_second --KDV_ARGS "2"
+
+# Stage II TFDM
+python 2stage_stochastic_time_independent.py --Model kdv --params_name kdv \
+  --KDV_ARGS "B_stage1.npy stage1"
+
+# Stage II SRAN / VAE
+python 2stage_stochastic_time_independent.py --Model kdv --params_name kdv \
+  --KDV_STEP stage2_alt --KDV_ARGS "sran B_stage1.npy stage1"
+
+# Feedback
+python feedback.py --case kdv --kdv-args "gen_samples_stage1.npy cal"
+
+# WSINDy
+python comparison_wsindy.py --params_name kdv --KDV_ARGS "mean"
+```
+
+Direct module form (same code):
+
+```bash
+python -m utils.kdv.run stage1 -- --trees 60 --iters 10
+python -m utils.kdv.run stage2 -- B_stage1.npy stage1
+```
+
 ## Repository layout
 
 ```text
@@ -193,6 +259,7 @@ TurbulentFEX/
 │   │   └── ...
 │   └── Example/
 │       ├── MC_triad/MC_triad.py
+│       ├── KdV/                 # KdV-32 scripts + Results/ (gitignored)
 │       └── Tree_structure.svg
 └── README.md
 ```
@@ -211,7 +278,8 @@ Core packages used by the project include:
 
 ## Notes
 
-- Main experiment data/results are under `src/Example/MC_triad/Results/`.
+- Triad experiment data/results are under `src/Example/MC_triad/Results/` (gitignored).
+- KdV experiment data/models/results are under `src/Example/KdV/Results/` (gitignored).
 - For detailed script-level behavior and options, see comments/docstrings in the corresponding files under `src/`.
 
 ## Contact

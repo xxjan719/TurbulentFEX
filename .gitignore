@@ -20,3 +20,5 @@ src/slurm/*
 !src/slurm/srun_perturbed_cascade_feedback.sh
 archive/*
 src/Example/Tree_structure.pdf
+src/Example/KdV/Results/*
+!src/Example/KdV/Results/.gitkeep

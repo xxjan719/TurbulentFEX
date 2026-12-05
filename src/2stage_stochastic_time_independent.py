@@ -37,6 +37,8 @@ import config
 
 # Import specific functions from ODE Parser
 args = config.parse_args()
+from utils.kdv.dispatch import _dispatch_kdv_if_requested
+_dispatch_kdv_if_requested(args, default_step='stage2')
 if args.params_name == 'perturbed_cascade' or args.CASE_DIR:
     log_device = args.DEVICE if torch.cuda.is_available() and args.DEVICE != 'cpu' else 'cpu'
     if log_device == 'auto':

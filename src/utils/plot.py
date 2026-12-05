@@ -826,12 +826,15 @@ def plot_cross_term_vs_noise_before_after(before,
 
     def _series(coeff, dim_key, truth):
         term = term_names[dim_key]
-        values = coeff.get(dim_key, {}).get(term, [])
-        if values is None or len(values) == 0:
+        values = np.asarray(coeff.get(dim_key, {}).get(term, []), float)
+        if values.size == 0:
             return None, None
         x = np.asarray(noise_levels[:len(values)], float)
-        err = np.maximum(np.abs(np.asarray(values, float) - truth), 1e-16)
-        return x, np.log10(err)
+        err = np.abs(values - truth)
+        keep = np.isfinite(values) & np.isfinite(err)
+        if not np.any(keep):
+            return None, None
+        return x[keep], np.log10(np.maximum(err[keep], 1e-16))
 
     for r, coeff_list in enumerate(rows):
         for c, ax in enumerate(axes[r]):
@@ -853,14 +856,16 @@ def plot_cross_term_vs_noise_before_after(before,
             x1x2 = coeff.get('dim_3', {}).get('x1x2', [])
             n_pts = min(len(x2x3), len(x1x3), len(x1x2))
             if n_pts:
-                summed = np.asarray(x2x3[:n_pts]) + np.asarray(x1x3[:n_pts]) + np.asarray(x1x2[:n_pts])
-                y_sum = np.log10(np.maximum(np.abs(summed), 1e-16))
-                row_logs[r].append(y_sum)
-                y_sum = np.maximum(y_sum, display_floor)
-                handle = ax.plot(noise_levels[:n_pts], y_sum, linestyle='-', marker='^', color='#d62728',
-                                 linewidth=2, markersize=5)[0]
-                if r == 0 and c == 0:
-                    legend_handles.append(handle)
+                summed = np.asarray(x2x3[:n_pts], float) + np.asarray(x1x3[:n_pts], float) + np.asarray(x1x2[:n_pts], float)
+                keep = np.isfinite(summed)
+                if np.any(keep):
+                    y_sum = np.log10(np.maximum(np.abs(summed[keep]), 1e-16))
+                    row_logs[r].append(y_sum)
+                    y_sum = np.maximum(y_sum, display_floor)
+                    handle = ax.plot(np.asarray(noise_levels[:n_pts], float)[keep], y_sum, linestyle='-', marker='^', color='#d62728',
+                                     linewidth=2, markersize=5)[0]
+                    if r == 0 and c == 0:
+                        legend_handles.append(handle)
             if r == 0:
                 ax.set_title(panel_labels[c], fontsize=title_fs)
             if r == 1:
@@ -3028,6 +3033,580 @@ def run_discussion_choice5_high_order_moments_grid(
     print("[INFO] Finished: saved 2 PDFs (discussion choice 5, high-order moments):")
     for p in saved_paths:
         print(f"       {p}")
+
+
+def plot_discussion5_fifth_moment_recovery(
+    rows,
+    save_path,
+    fs=30,
+    fs_xaxis=26,
+    fs_yaxis=28,
+    log_label="discussion 5 fourth- and fifth-moment recovery",
+):
+    """Rows are regimes. Four Stage II columns, then four feedback columns, for two 4th and two 5th moments."""
+    from matplotlib.lines import Line2D
+
+    from .helper import MOMENT_4_INDICES, MOMENT_5_INDICES
+
+    moment_specs = (
+        [(4, tup) for tup in MOMENT_4_INDICES[:2]]
+        + [(5, tup) for tup in MOMENT_5_INDICES[:2]]
+    )
+    col_labels = [
+        stage + "\n" + _moment_label_u123(order, tup)
+        for stage in ("Stage II", "Feedback")
+        for order, tup in moment_specs
+    ]
+    # Legend order: Ground Truth, FEX-TFDM, FEX-SRAN, FEX-VAE.
+    # Overlap (top → bottom): orange TFDM, pink SRAN, green VAE, then GT.
+    series_keys = (
+        ("gt", "Ground Truth", "black", "-", 2.0, 2),
+        ("tfdm", "FEX-TFDM", "#ff7f0e", "-", 1.6, 5),
+        ("sran", "FEX-SRAN", "#e377c2", "-", 1.6, 4),
+        ("vae", "FEX-VAE", "#2ca02c", "-", 1.6, 3),
+    )
+    nrows, ncols = len(rows), 8
+    # Match other discussion grids: wider panels so 26–30 pt labels stay readable.
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(5.2 * ncols, 3.9 * nrows), sharex=True, squeeze=False,
+    )
+    for r, row in enumerate(rows):
+        for c in range(ncols):
+            ax = axes[r, c]
+            stage = "origin" if c < 4 else "feedback"
+            moment = c % 4
+            time = np.asarray(row["time"], dtype=float)
+            # Draw lower layers first so orange ends up on top of pink/green.
+            for key, _label, color, style, width, z in sorted(
+                series_keys, key=lambda item: item[5]
+            ):
+                values = row[stage].get(key)
+                if values is None:
+                    continue
+                ax.plot(time, np.asarray(values[moment], dtype=float), style,
+                        color=color, linewidth=width, zorder=z)
+            if stage == "origin":
+                ols = row[stage].get("ols")
+                if ols is not None:
+                    ols_time = np.asarray(row[stage]["ols_time"], dtype=float)
+                    ax.plot(ols_time, np.asarray(ols[moment], dtype=float), "--",
+                            color="#0072B2", linewidth=1.6, zorder=2.5)
+            _shade_training_domain(ax, 10.0)
+            if r == 0:
+                ax.set_title(col_labels[c], fontsize=fs, pad=10)
+            if c == 0:
+                # Horizontal regime names as a clean left column.
+                ax.set_ylabel(
+                    row["label"],
+                    fontsize=fs_yaxis,
+                    rotation=0,
+                    ha="right",
+                    va="center",
+                    labelpad=28,
+                )
+            if r == nrows - 1:
+                ax.set_xlabel("Time", fontsize=fs_xaxis)
+            ax.tick_params(axis="both", labelsize=fs_xaxis, pad=4)
+            ax.grid(True, alpha=0.25, linestyle="-", linewidth=0.6)
+            ax.yaxis.get_offset_text().set_fontsize(max(14, fs_xaxis - 4))
+    handles = [
+        Line2D([0], [0], color=color, lw=3.0, linestyle=style, label=label)
+        for _key, label, color, style, _width, _z in series_keys
+    ]
+    handles += [
+        Line2D([0], [0], color="#0072B2", lw=3.0, linestyle="--", label="OLS + Gaussian"),
+        _training_domain_handle(),
+    ]
+    # Extra left margin for horizontal regime names; reserve a thin strip for the legend.
+    plt.tight_layout(rect=[0.11, 0.02, 1.0, 0.97])
+    # Anchor legend bottom just above the panel titles (avoids a floating gap).
+    fig.legend(
+        handles=handles, loc="lower center", ncol=6, fontsize=fs, frameon=False,
+        bbox_to_anchor=(0.55, 0.972), borderaxespad=0.0,
+        columnspacing=1.6, handlelength=2.6, handletextpad=0.7,
+    )
+    save_path = os.path.abspath(save_path)
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    root, ext = os.path.splitext(save_path)
+    if ext.lower() != ".png":
+        png_path = root + ".png"
+        plt.savefig(png_path, dpi=300, bbox_inches="tight")
+        print(f"[INFO] Saved {log_label} PNG to: {png_path}")
+    plt.close(fig)
+    print(f"[INFO] Saved {log_label} to: {save_path}")
+
+
+def _ols_fifth_moments_subprocess(args, regime, case):
+    """Calibrated OLS fifth moments in a process that has not loaded PyTorch."""
+    import subprocess
+    import sys
+    import tempfile
+
+    script = os.path.join(os.path.dirname(__file__), "ols_fifth_moments.py")
+    fit = os.path.join(case, f"noise_{args.NOISE_LEVEL}", "feedback", "OLS", "regression_gaussians.npz")
+    fd, out = tempfile.mkstemp(suffix=".npz")
+    os.close(fd)
+    cmd = [
+        sys.executable, script,
+        "--fit", fit,
+        "--out", out,
+        "--regime", regime,
+        "--trajectories", str(int(args.DISCUSSION_TRAJECTORIES)),
+        "--end-time", str(float(args.DISCUSSION_END_TIME)),
+        "--seed", str(int(args.SEED)),
+        "--noise-level", str(float(args.NOISE_LEVEL)),
+    ]
+    env = os.environ.copy()
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+    print(f"[INFO] OLS fifth moments for {regime} in a separate process", flush=True)
+    try:
+        subprocess.check_call(cmd, env=env)
+        with np.load(out, allow_pickle=False) as bundle:
+            origin = np.asarray(bundle["origin"], dtype=np.float32)
+            time = np.asarray(bundle["time"], dtype=np.float64)
+    finally:
+        if os.path.isfile(out):
+            os.remove(out)
+    return origin, time
+
+
+def _stack_high_orders(series):
+    """First two 4th-moment traces, then the first two 5th-moment traces."""
+    return np.concatenate([
+        np.asarray(series[4][:2], dtype=np.float32),
+        np.asarray(series[5][:2], dtype=np.float32),
+    ], axis=0)
+
+
+def _ols_from_gaussian_cache(args, case):
+    """Stage II OLS curves already stored with the Gaussian baseline."""
+    end = float(args.DISCUSSION_END_TIME)
+    mode = args.DISCUSSION_NOISE_MODE
+    path = os.path.join(
+        case, f"noise_{args.NOISE_LEVEL}", "feedback", "figure_cache",
+        f"gaussian_{int(args.DISCUSSION_TRAJECTORIES)}_t{end:g}_{mode}_seed{args.SEED}.npz",
+    )
+    if not os.path.isfile(path):
+        return None
+    with np.load(path, allow_pickle=False) as bundle:
+        if "ols_calibrated__high4" not in bundle.files or "ols_calibrated__high5" not in bundle.files:
+            return None
+        values = np.concatenate([
+            np.asarray(bundle["ols_calibrated__high4"][:2], dtype=np.float32),
+            np.asarray(bundle["ols_calibrated__high5"][:2], dtype=np.float32),
+        ], axis=0)
+        time = np.asarray(bundle["ols_calibrated__Time_ind"], dtype=np.float64)
+    return values, time
+
+
+def _ensure_kdv_moment_cache(path):
+    import subprocess
+    import sys
+    if os.path.isfile(path):
+        with np.load(path, allow_pickle=False) as bundle:
+            needed = {"t", "truth", "tfdm_pre", "sran_pre", "vae_pre", "tfdm", "sran", "vae", "ols"}
+            if needed.issubset(bundle.files):
+                print(f"[INFO] Reusing KdV moment cache {path}", flush=True)
+                return
+    script = os.path.join(os.path.dirname(__file__), "kdv", "discussion5_moments.py")
+    env = os.environ.copy()
+    env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    print(f"[INFO] Computing KdV-32 fourth and fifth moments", flush=True)
+    subprocess.check_call([sys.executable, script], env=env)
+
+
+def run_discussion5_fifth_moment_figure(args, device, base_path, kdv_npz, save_path):
+    """Stage II in columns 1–4 and feedback in columns 5–8, for two 4th and two 5th moments."""
+    import config
+    from .helper import discussion_choice5_rollout
+
+    regimes = (
+        ("equipart", "Equipartition", 10000),
+        ("cascade", "Forward cascade", 10000),
+        ("dual_cascade", "Dual cascade", 10000),
+        ("periodic_cascade", "Periodic cascade", 10000),
+        ("random_cascade_deterministic", "Random cascade", 10000),
+        ("perturbed_cascade", "Perturbed cascade", 20000),
+    )
+    tag = f"m45_{int(args.DISCUSSION_TRAJECTORIES)}_t{float(args.DISCUSSION_END_TIME):g}_{args.DISCUSSION_NOISE_MODE}_seed{args.SEED}.npz"
+    _ensure_kdv_moment_cache(kdv_npz)
+    saved_feedback = getattr(args, "DISCUSSION_FEEDBACK", None)
+    saved_name = args.params_name
+    saved_log = args.LOG_SAVE_PATH
+    saved_count = getattr(args, "DISCUSSION_CHECKPOINT_SAMPLES", None)
+    rows = []
+    try:
+        for regime, label, count in regimes:
+            if regime == "perturbed_cascade":
+                case = config.case_directory(
+                    config.DIR_TRIAD, regime, str(device),
+                    getattr(args, "PERTURB_EPSILON", 0.2), args.SEED,
+                )
+            else:
+                case = os.path.join(base_path, regime)
+            cache = os.path.join(case, f"noise_{args.NOISE_LEVEL}", "feedback", "figure_cache", tag)
+            neural_cache = cache + ".neural.npz"
+            if os.path.isfile(cache):
+                print(f"[INFO] Reusing fifth-moment cache {cache}", flush=True)
+                with np.load(cache, allow_pickle=False) as bundle:
+                    stored = {key: bundle[key] for key in bundle.files}
+            else:
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                if os.path.isfile(neural_cache):
+                    print(f"[INFO] Reusing neural fifth-moment cache {neural_cache}", flush=True)
+                    with np.load(neural_cache, allow_pickle=False) as bundle:
+                        stored = {key: bundle[key] for key in bundle.files}
+                else:
+                    args.params_name = regime
+                    args.LOG_SAVE_PATH = os.path.join(case, f"noise_{args.NOISE_LEVEL}")
+                    args.DISCUSSION_CHECKPOINT_SAMPLES = count
+                    args.DISCUSSION_PRECOMPUTE_HIGH_ORDER_MOMENTS = True
+                    args.DISCUSSION_QUIET = True
+                    stored = {}
+                    for stage, flag in (("origin", None), ("feedback", "plot")):
+                        args.DISCUSSION_FEEDBACK = flag
+                        print(f"[INFO] {label} {stage} fifth-moment rollout", flush=True)
+                        np.random.seed(args.SEED)
+                        pack = discussion_choice5_rollout(args, device, plot_composite=False)
+                        ho = pack["high_order_moment_series"]
+                        stored["time"] = np.asarray(pack["Time_ind"], dtype=np.float64)
+                        for name in ("gt", "tfdm", "sran", "vae"):
+                            stored[f"{stage}_{name}"] = _stack_high_orders(ho[name])
+                    np.savez_compressed(neural_cache, **stored)
+                    print(f"[INFO] Saved {neural_cache}", flush=True)
+                cached_ols = _ols_from_gaussian_cache(args, case)
+                if cached_ols is None:
+                    origin_ols, ols_time = _ols_fifth_moments_subprocess(args, regime, case)
+                else:
+                    origin_ols, ols_time = cached_ols
+                    print(f"[INFO] Reusing Stage II OLS moments for {label}", flush=True)
+                stored["origin_ols"] = origin_ols
+                stored["origin_ols_time"] = ols_time
+                np.savez_compressed(cache, **stored)
+                print(f"[INFO] Saved {cache}", flush=True)
+            def stage_block(stage, source):
+                block = {name: source[f"{stage}_{name}"] for name in ("gt", "tfdm", "sran", "vae")}
+                if stage == "origin":
+                    block["ols"] = source["origin_ols"]
+                    block["ols_time"] = source["origin_ols_time"]
+                else:
+                    block["ols"] = None
+                return block
+            rows.append({
+                "label": label,
+                "time": stored["time"],
+                "origin": stage_block("origin", stored),
+                "feedback": stage_block("feedback", stored),
+            })
+    finally:
+        args.params_name = saved_name
+        args.LOG_SAVE_PATH = saved_log
+        args.DISCUSSION_FEEDBACK = saved_feedback
+        if saved_count is None and hasattr(args, "DISCUSSION_CHECKPOINT_SAMPLES"):
+            delattr(args, "DISCUSSION_CHECKPOINT_SAMPLES")
+        else:
+            args.DISCUSSION_CHECKPOINT_SAMPLES = saved_count
+
+    with np.load(kdv_npz, allow_pickle=False) as bundle:
+        kdv_time = np.asarray(bundle["t"], dtype=np.float64)
+        truth = np.asarray(bundle["truth"], dtype=np.float64)
+        ols = np.asarray(bundle["ols"], dtype=np.float64)
+        before = {name: np.asarray(bundle[name], dtype=np.float64) for name in ("tfdm_pre", "sran_pre", "vae_pre")}
+        after = {name: np.asarray(bundle[name], dtype=np.float64) for name in ("tfdm", "sran", "vae")}
+    # The Heun Gaussian is identified on the training trajectories, which end at t=10.
+    train = kdv_time <= 10.0 + 1e-9
+    ols_time = kdv_time[train]
+    ols = ols[train]
+    for group, label in ((0, "KdV low modes"), (1, "KdV high modes")):
+        def curves(values):
+            return values[:, group, :].T
+        rows.append({
+            "label": label,
+            "time": kdv_time,
+            "origin": {
+                "gt": curves(truth),
+                "tfdm": curves(before["tfdm_pre"]),
+                "sran": curves(before["sran_pre"]),
+                "vae": curves(before["vae_pre"]),
+                "ols": curves(ols),
+                "ols_time": ols_time,
+            },
+            "feedback": {
+                "gt": curves(truth),
+                "tfdm": curves(after["tfdm"]),
+                "sran": curves(after["sran"]),
+                "vae": curves(after["vae"]),
+                "ols": None,
+            },
+        })
+    plot_discussion5_fifth_moment_recovery(
+        rows, save_path, fs=30, fs_xaxis=26, fs_yaxis=28,
+    )
+
+
+def plot_discussion_stage_columns(
+    rows,
+    save_path,
+    log_label,
+    fs=22,
+    fs_xaxis=16,
+    fs_yaxis=16,
+):
+    """Six columns: three quantities at Stage II, then the same three after feedback."""
+    from matplotlib.lines import Line2D
+
+    # Overlap, top to bottom: orange TFDM, pink SRAN, green VAE, then ground truth.
+    series_keys = (
+        ("gt", "Ground Truth", "black", "-", 2.0, 2),
+        ("tfdm", "FEX-TFDM", "#ff7f0e", "-", 1.6, 5),
+        ("sran", "FEX-SRAN", "#e377c2", "-", 1.6, 4),
+        ("vae", "FEX-VAE", "#2ca02c", "-", 1.6, 3),
+    )
+    nrows, ncols = len(rows), 6
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(4.6 * ncols, 3.2 * nrows), sharex=True, squeeze=False,
+    )
+    for r, row in enumerate(rows):
+        titles = row["titles"]
+        for c in range(ncols):
+            ax = axes[r, c]
+            stage = "origin" if c < 3 else "feedback"
+            component = c % 3
+            block = row[stage]
+            time = np.asarray(block["time"], dtype=float)
+            for key, _label, color, style, width, z in sorted(series_keys, key=lambda item: item[5]):
+                values = block.get(key)
+                if values is None:
+                    continue
+                ax.plot(time, np.asarray(values[component], dtype=float), style,
+                        color=color, linewidth=width, zorder=z)
+            if stage == "origin" and block.get("ols") is not None:
+                ax.plot(
+                    np.asarray(block["ols_time"], dtype=float),
+                    np.asarray(block["ols"][component], dtype=float),
+                    "--", color="#0072B2", linewidth=1.6, zorder=2.5,
+                )
+            _shade_training_domain(ax, 10.0)
+            if r == 0:
+                ax.set_title(titles[c], fontsize=fs)
+            if c == 0:
+                ax.set_ylabel(row["label"], fontsize=fs_yaxis, labelpad=12)
+            if r == nrows - 1:
+                ax.set_xlabel("Time", fontsize=fs_xaxis)
+            ax.tick_params(axis="both", labelsize=fs_xaxis)
+            ax.grid(True, alpha=0.25, linestyle="-", linewidth=0.6)
+            ax.yaxis.get_offset_text().set_fontsize(max(10, fs_xaxis - 4))
+    handles = [
+        Line2D([0], [0], color=color, lw=2.5, linestyle=style, label=label)
+        for _key, label, color, style, _width, _z in series_keys
+    ]
+    handles += [
+        Line2D([0], [0], color="#0072B2", lw=2.5, linestyle="--", label="OLS + Gaussian"),
+        _training_domain_handle(),
+    ]
+    fig.legend(
+        handles=handles, loc="upper center", ncol=6, fontsize=fs, frameon=False,
+        bbox_to_anchor=(0.5, 1.01), borderaxespad=0.0,
+    )
+    plt.tight_layout(rect=[0.04, 0.02, 1, 0.93])
+    save_path = os.path.abspath(save_path)
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    root, ext = os.path.splitext(save_path)
+    if ext.lower() != ".png":
+        png_path = root + ".png"
+        plt.savefig(png_path, dpi=300, bbox_inches="tight")
+        print(f"[INFO] Saved {log_label} PNG to: {png_path}")
+    plt.close(fig)
+    print(f"[INFO] Saved {log_label} to: {save_path}")
+
+
+def _stage_titles(names):
+    return [stage + "\n" + name for stage in ("Stage II", "Feedback") for name in names]
+
+
+def _ensure_kdv_low_moment_cache(path):
+    import subprocess
+    import sys
+    needed = {
+        "t", "truth_mean", "truth_cov", "truth_m3",
+        "tfdm_pre_mean", "sran_pre_mean", "vae_pre_mean",
+        "tfdm_mean", "sran_mean", "vae_mean",
+        "ols_t", "ols_mean", "ols_cov", "ols_m3",
+    }
+    if os.path.isfile(path):
+        with np.load(path, allow_pickle=False) as bundle:
+            if needed.issubset(bundle.files):
+                print(f"[INFO] Reusing KdV mean/covariance cache {path}", flush=True)
+                return
+    script = os.path.join(os.path.dirname(__file__), "kdv", "discussion5_moments.py")
+    env = os.environ.copy()
+    env.update({
+        "KMP_DUPLICATE_LIB_OK": "TRUE",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+    })
+    print("[INFO] Computing KdV-32 means, covariances, and third moments", flush=True)
+    subprocess.check_call([sys.executable, script, "--low"], env=env)
+
+
+def run_discussion_low_order_figures(args, device, base_path, kdv_npz):
+    """Four figures: means, variances, cross-covariances, and three third moments."""
+    import config
+
+    regimes = (
+        ("equipart", "Equipartition"),
+        ("cascade", "Forward cascade"),
+        ("dual_cascade", "Dual cascade"),
+        ("periodic_cascade", "Periodic cascade"),
+        ("random_cascade_deterministic", "Random cascade"),
+        ("perturbed_cascade", "Perturbed cascade"),
+    )
+    tag = (
+        f"{int(args.DISCUSSION_TRAJECTORIES)}_t{float(args.DISCUSSION_END_TIME):g}_"
+        f"{args.DISCUSSION_NOISE_MODE}_seed{args.SEED}.npz"
+    )
+    _ensure_kdv_low_moment_cache(kdv_npz)
+    third = ((0, 1, 2), (0, 1, 1), (0, 2, 2))
+    specs = (
+        ("discussion5_first_moment.pdf", "first moments",
+         _stage_titles((r"$\langle u_1\rangle$", r"$\langle u_2\rangle$", r"$\langle u_3\rangle$")),
+         "mean"),
+        ("discussion5_variance.pdf", "variances",
+         _stage_titles((
+             r"$\mathrm{cov}(u_1,u_1)$", r"$\mathrm{cov}(u_2,u_2)$", r"$\mathrm{cov}(u_3,u_3)$",
+         )),
+         "var"),
+        ("discussion5_covariance.pdf", "cross-covariances",
+         _stage_titles((
+             r"$\mathrm{cov}(u_1,u_2)$", r"$\mathrm{cov}(u_1,u_3)$", r"$\mathrm{cov}(u_2,u_3)$",
+         )),
+         "cross"),
+        ("discussion5_third_moment.pdf", "third moments",
+         _stage_titles((
+             r"$\langle M_{123}\rangle$", r"$\langle M_{122}\rangle$", r"$\langle M_{133}\rangle$",
+         )),
+         "third"),
+    )
+
+    def components(mean, cov, moment):
+        cross = ((0, 1), (0, 2), (1, 2))
+        return {
+            "mean": np.asarray(mean, dtype=np.float32),
+            "var": np.stack([cov[i, i] for i in range(3)]).astype(np.float32),
+            "cross": np.stack([cov[i, j] for i, j in cross]).astype(np.float32),
+            "third": np.stack([moment[i, j, k] for i, j, k in third]).astype(np.float32),
+        }
+
+    rows_by_kind = {kind: [] for _pdf, _label, _titles, kind in specs}
+    for regime, label in regimes:
+        if regime == "perturbed_cascade":
+            case = config.case_directory(
+                config.DIR_TRIAD, regime, str(device),
+                getattr(args, "PERTURB_EPSILON", 0.2), args.SEED,
+            )
+        else:
+            case = os.path.join(base_path, regime)
+        cache = os.path.join(case, f"noise_{args.NOISE_LEVEL}", "feedback", "figure_cache")
+        gauss_path = os.path.join(
+            cache,
+            f"gaussian_{int(args.DISCUSSION_TRAJECTORIES)}_t{float(args.DISCUSSION_END_TIME):g}_"
+            f"{args.DISCUSSION_NOISE_MODE}_seed{args.SEED}.npz",
+        )
+        with np.load(os.path.join(cache, "origin_" + tag), allow_pickle=False) as origin, \
+             np.load(os.path.join(cache, "feedback_" + tag), allow_pickle=False) as feedback, \
+             np.load(gauss_path, allow_pickle=False) as gauss:
+            origin_time = np.asarray(origin["Time_ind"], dtype=np.float64)
+            feedback_time = np.asarray(feedback["Time_ind"], dtype=np.float64)
+            ols_time = np.asarray(gauss["ols_calibrated__Time_ind"], dtype=np.float64)
+            origin_parts = {
+                name: components(origin[f"mean_pred_{name}"], origin[f"cov_pred_{name}"], origin[f"moment3_pred_{name}"])
+                if name != "gt" else
+                components(origin["mean_gt"], origin["cov_gt"], origin["moment3_gt"])
+                for name in ("gt", "tfdm", "sran", "vae")
+            }
+            feedback_parts = {
+                "gt": components(feedback["mean_gt"], feedback["cov_gt"], feedback["moment3_gt"]),
+                **{
+                    name: components(
+                        feedback[f"mean_pred_{name}"], feedback[f"cov_pred_{name}"], feedback[f"moment3_pred_{name}"],
+                    )
+                    for name in ("tfdm", "sran", "vae")
+                },
+            }
+            ols_parts = components(
+                gauss["ols_calibrated__mean"], gauss["ols_calibrated__cov"], gauss["ols_calibrated__moment3"],
+            )
+        for _pdf, _label, titles, kind in specs:
+            rows_by_kind[kind].append({
+                "label": label,
+                "titles": titles,
+                "origin": {
+                    "time": origin_time,
+                    **{name: origin_parts[name][kind] for name in ("gt", "tfdm", "sran", "vae")},
+                    "ols": ols_parts[kind],
+                    "ols_time": ols_time,
+                },
+                "feedback": {
+                    "time": feedback_time,
+                    **{name: feedback_parts[name][kind] for name in ("gt", "tfdm", "sran", "vae")},
+                    "ols": None,
+                },
+            })
+
+    with np.load(kdv_npz, allow_pickle=False) as bundle:
+        kdv_time = np.asarray(bundle["t"], dtype=np.float64)
+        ols_time = np.asarray(bundle["ols_t"], dtype=np.float64)
+        def group_parts(prefix, group):
+            mean = np.asarray(bundle[f"{prefix}_mean"][:, group, :].T, dtype=np.float32)
+            cov = np.asarray(bundle[f"{prefix}_cov"][:, group], dtype=np.float64)
+            moment = np.asarray(bundle[f"{prefix}_m3"][:, group, :].T, dtype=np.float32)
+            cov_t = np.transpose(cov, (1, 2, 0))
+            return {
+                "mean": mean,
+                "var": np.stack([cov_t[i, i] for i in range(3)]).astype(np.float32),
+                "cross": np.stack([cov_t[i, j] for i, j in ((0, 1), (0, 2), (1, 2))]).astype(np.float32),
+                "third": moment,
+            }
+        stored = {}
+        for group, label in ((0, "KdV low modes"), (1, "KdV high modes")):
+            stored[label] = {
+                "origin": {name: group_parts(prefix, group) for name, prefix in (
+                    ("gt", "truth"), ("tfdm", "tfdm_pre"), ("sran", "sran_pre"), ("vae", "vae_pre"),
+                )},
+                "feedback": {name: group_parts(prefix, group) for name, prefix in (
+                    ("gt", "truth"), ("tfdm", "tfdm"), ("sran", "sran"), ("vae", "vae"),
+                )},
+                "ols": group_parts("ols", group),
+            }
+    for _pdf, label, titles, kind in specs:
+        for row_label, blocks in stored.items():
+            rows_by_kind[kind].append({
+                "label": row_label,
+                "titles": titles,
+                "origin": {
+                    "time": kdv_time,
+                    **{name: blocks["origin"][name][kind] for name in ("gt", "tfdm", "sran", "vae")},
+                    "ols": blocks["ols"][kind],
+                    "ols_time": ols_time,
+                },
+                "feedback": {
+                    "time": kdv_time,
+                    **{name: blocks["feedback"][name][kind] for name in ("gt", "tfdm", "sran", "vae")},
+                    "ols": None,
+                },
+            })
+        plot_discussion_stage_columns(
+            rows_by_kind[kind], os.path.join(base_path, _pdf), f"discussion 5 {label}",
+        )
 
 
 def plot_discussion5_offdiagonal_cov_grid(
