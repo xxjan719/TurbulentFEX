@@ -519,9 +519,13 @@ def _discussion3_expression_file(case):
 def _discussion3_parse_expressions(path):
     text = Path(path).read_text()
     found = {}
-    # Accept both "Noise 1.0 ODE" and "NOISE 2.0" headers used across regimes.
-    for part in re.split(r'\n(?:NOISE|Noise)\s+', text)[1:]:
-        level = float(re.match(r'([0-9.]+)', part).group(1))
+    # Cascade starts with "Noise 0.0 ODE" at column 0; later blocks use "NOISE 0.2".
+    # Split on Noise/NOISE at the start of a line, including the first line.
+    for part in re.split(r'(?m)^(?:NOISE|Noise)\s+', text)[1:]:
+        header = re.match(r'([0-9.]+)', part)
+        if header is None:
+            raise ValueError(f'{path}: bad noise header block: {part[:80]!r}')
+        level = float(header.group(1))
         exprs = []
         for dim in (1, 2, 3):
             match = re.search(rf'dimension_{dim}:\s*(.+)', part)
@@ -529,7 +533,8 @@ def _discussion3_parse_expressions(path):
                 raise ValueError(f'{path}: missing dimension_{dim} at noise {level}')
             exprs.append(match.group(1).strip())
         found[level] = exprs
-    missing = [level for level in _DISCUSSION3_NOISE_LEVELS if level not in found]
+    missing = [level for level in _DISCUSSION3_NOISE_LEVELS
+               if not any(np.isclose(level, key) for key in found)]
     if missing:
         raise ValueError(f'{path}: missing noise levels {missing}')
     return found
